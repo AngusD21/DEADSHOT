@@ -14,8 +14,8 @@ import pyrealsense2 as rs
 from Ball_Tracking.ekf import EKF3DDrag
 from Ball_Tracking.review_wizard import ReviewWizard, ReviewCapture
 from Ball_Tracking.plane_wizard import PlaneSetupWizard, TablePlane
-from Ball_Tracking.graphics_objects import AspectImageView, BackgroundLogo, CollapsibleCard, _apply_overlays, _apply_rotation, _as_np, _compute_cloud, _hstack_same_height, _map_px_for_display, _valid_frame, apply_dark_theme, make_card, bgr_np_to_qimage, _roi_colouring, qimage_to_bgr_np
-from Ball_Tracking.plane_math import _render_interest_region_from_cloud, overlay_plane_and_roi_on_bgr_po, colourise_depth, plane_poly_px_from_overlay
+from Ball_Tracking.graphics_objects import AspectImageView, BackgroundLogo, CollapsibleCard, RangeSlider, _apply_overlays, _apply_rotation, _as_np, _compute_cloud, _hstack_same_height, _map_px_for_display, _valid_frame, apply_dark_theme, make_card, bgr_np_to_qimage, _roi_colouring, qimage_to_bgr_np
+from Ball_Tracking.plane_math import _render_interest_region_from_cloud, _roi_mask_points_world, depth_px_to_world, overlay_plane_and_roi_on_bgr_po, colourise_depth, plane_poly_px_from_overlay, roi_mask_points_world
 from Communications.ipc import ControlListener, InterceptPublisher, InterceptSender
 
 # =========================== CONFIG ===========================
@@ -64,6 +64,7 @@ class CameraWorker(QtCore.QThread):
 	camera_ok = QtCore.pyqtSignal(bool)         # camera connection
 	fast_ok = QtCore.pyqtSignal(bool)         	# fast connection
 	rgb_for_wizard = QtCore.pyqtSignal(QtGui.QImage)
+	fast_status = QtCore.pyqtSignal(bool, bool)
 
 	def __init__(self, parent=None):
 		super().__init__(parent)
@@ -110,11 +111,12 @@ class CameraWorker(QtCore.QThread):
 
 		self.draw_roi = False
 		self.draw_plane = True
-		self.colour_roi = False
+		self.colour_by = 'Depth Band'
 
-		self.plane_overlay = None
-		self.plane_n = None
-		self.plane_d = None
+		self.plane = None
+		self.depth_band = [0,10]
+		self.target_mm = None
+		self.tol_mm = 50
 
 		# IPC / authority
 		self.ctrl = ControlListener() if ControlListener else None
@@ -135,12 +137,24 @@ class CameraWorker(QtCore.QThread):
 		# EKF & detection state
 		self.detector_mode = "depth_roi"
 		self.detected = False
+		self.validated_detection = False
 		self.ekf = None
 		self.ball_depth_mm = 0.0
 		self.calib_radius_px = None
 		self.calib_depth_mm = None
 		self.ball_centers_px = []
 		self.undetected_count = 0
+
+		self.det_state = "IDLE"      	# "IDLE" | "PENDING" | "TRACKING"
+		self.hit_streak = 0          	# consecutive confirmed hits
+		self.miss_streak = 0         	# consecutive misses (resets on hit)
+		self.detect_started_t = 0.0  	# when we entered PENDING
+		self.v_hist = deque(maxlen=16)
+		self.pos_hist = deque(maxlen=16)  # keep a short trail for velocity/validation
+		self.VALIDATION_MIN_HITS = 3      # require 3 consecutive hits to validate
+		self.PENDING_TIMEOUT_S = 1.0      # if not validated within 1.0 s, reset
+		self.LOSE_AFTER_MISSES = 8        # misses to drop TRACKING
+		self.PENDING_MISS_LIMIT = 2       # misses to drop PENDING
 
 		# Review
 		self.review = None
@@ -248,7 +262,7 @@ class CameraWorker(QtCore.QThread):
 			if 1:
 				show_bgr = None
 				c_bgr = None
-				po = self.plane_overlay
+				po = self.plane
 				ro = self.roi_dict
 				cloud = self._last_cloud
 
@@ -259,8 +273,8 @@ class CameraWorker(QtCore.QThread):
 					depth_u16 = _as_np(depth_frame)
 					if depth_u16 is None:
 						continue
-					cloud = _compute_cloud(depth_frame, cloud, self.colour_roi)
-					d_img = _roi_colouring(depth_u16, self.intrinsics, cloud, po, self.colour_roi, ro, self.depth_scale)
+					cloud = _compute_cloud(depth_frame, cloud, self.colour_by)
+					d_img = _roi_colouring(depth_u16, self.intrinsics, cloud, po, self.colour_by, ro, self.depth_scale, self.target_mm, self.tol_mm, self.depth_band)
 					d_bgr = _apply_overlays(d_img, self.intrinsics, po, self.draw_plane, self.draw_roi, ro)
 					d_bgr = _apply_rotation(self.rot_k, d_bgr)
 					show_bgr = d_bgr
@@ -271,8 +285,8 @@ class CameraWorker(QtCore.QThread):
 						continue
 
 					# Depth side
-					cloud = _compute_cloud(depth_frame, cloud, self.colour_roi)
-					d_img = _roi_colouring(depth_u16, self.intrinsics, cloud, po, self.colour_roi, ro, self.depth_scale)
+					cloud = _compute_cloud(depth_frame, cloud, self.colour_by)
+					d_img = _roi_colouring(depth_u16, self.intrinsics, cloud, po, self.colour_by, ro, self.depth_scale, self.target_mm, self.tol_mm, self.depth_band)
 					d_bgr = _apply_overlays(d_img, self.intrinsics, po, self.draw_plane, self.draw_roi, ro)
 					d_bgr = _apply_rotation(self.rot_k, d_bgr)
 
@@ -305,13 +319,12 @@ class CameraWorker(QtCore.QThread):
                     "ts": time.time(),
                     "pred_px": None,
                     "meas_px": None,
+					"meas_r": None,
+					"xyz": None,
                     "state": self.ekf.x.tolist() if self.ekf is not None else None,
                     "intercept_t": None,
                     "intercept_xyz": None,
-                    "dt": EKF_DT,
-                    "detector_mode": self.detector_mode,
-                    "intrinsics": self._intrinsics_dict(),
-                    "plane": (self.plane_overlay.copy() if self.plane_overlay else None)
+                    "dt": EKF_DT
                 }
 
 				# Point cloud
@@ -337,130 +350,265 @@ class CameraWorker(QtCore.QThread):
 							pass
 
 				if self.track:
-					# ===== Tracking =====
-					if not self.detected:
-						# seed by chosen detector
-						cxy = r_px = depth_m = p3d = None
-						if self.detector_mode == "depth_roi":
-							cxy, r_px, depth_m = self._detect_depth_roi_only(depth_u16)
-							if cxy is not None:
-								p3d = np.asarray(rs.rs2_deproject_pixel_to_point(self.intrinsics, [float(cxy[0]), float(cxy[1])], float(depth_m)), float)
-						elif self.detector_mode == "roi_3d_cluster":
-							cxy, r_px, depth_mm_hint, p3d = self._detect_roi_3d_cluster(depth_u16)
-							depth_m = (depth_mm_hint/1000.0) if depth_mm_hint else None
-						else:  # "hybrid_2d3d"
-							cxy, r_px, depth_m, p3d = self._detect_hybrid_2d3d(depth_u16)
+					if self.detector_mode == "depth_roi":
+						# ---- STATE: IDLE ----
+						if self.det_state == "IDLE":
+							# try to seed
+							seed, xyz = self._dt_detect_circle_in_depth(depth_u16)
+							if seed is not None:
+								(cx, cy), r_px, depth_mm = seed
+								self.calib_radius_px = int(r_px)
+								self.ball_depth_mm   = float(depth_mm)
+								self.calib_depth_mm  = float(depth_mm)
+								self.pos_hist.clear()
+								self.v_hist.clear()
+								self.pos_hist.append((cx, cy))
 
-						if cxy is not None and p3d is not None and depth_m is not None:
-							cx, cy = cxy
-							self.ball_depth_mm = depth_m * 1000.0
-							self.calib_radius_px = r_px or self.calib_radius_px or 20
-							self.calib_depth_mm = self.ball_depth_mm
+								# Enter PENDING (do NOT start recording yet)
+								self.det_state = "PENDING"
+								self.hit_streak = 1
+								self.miss_streak = 0
+								self.detect_started_t = time.time()
 
-							# EKF with correct gravity vector: g = -9.81 * n̂
-							if self.plane_n is not None: n_up = np.asarray(self.plane_n, float).reshape(3)
-							else: n_up = np.asarray([0,1,0], float).reshape(3)
-							g_vec = -9.81 * n_up
-							self.ekf = EKF3DDrag(dt=EKF_DT, g=g_vec, beta_drag=BETA_DRAG, Q_pos=Q_POS, Q_vel=Q_VEL, R_xyz=R_XYZ)
-							self.ekf.initialize(p3d, v_xyz=None)
+								# Visual cue only (no review.start here)
+								meta["meas_px"] = (cx, cy)
+								meta["meas_r"] = r_px
+								meta["xyz"] = xyz
+								meta["detected_cue"] = False  # keep screen normal until validated
 
-							self.ball_centers_px = [tuple(cxy)]
-							self.detected = True
-							self.undetected_count = 0
+						# ---- STATE: PENDING (build confidence) ----
+						elif self.det_state == "PENDING":
+							# pixel-velocity prediction from last 2 positions
+							if len(self.pos_hist) >= 2:
+								(x1, y1), (x2, y2) = self.pos_hist[-2], self.pos_hist[-1]
+								pred = (x2 + (x2 - x1), y2 + (y2 - y1))
+							else:
+								pred = self.pos_hist[-1] if self.pos_hist else (depth_u16.shape[1]//2, depth_u16.shape[0]//2)
 
-							if self.enable_record:
-								self.review.start()
-								# Pre-roll: dump last 1s from prebuffer
-								try:
-									for (db_u16, db_meta) in list(self._prebuf):
-										self.review.tick(db_u16, db_meta)
-								except Exception:
-									pass
+							# generous search/tolerance while pending
+							cxy, depth_mm, exp_r, xyz = self._dt_depth_focus(
+								depth_u16, self.ball_depth_mm, self.calib_radius_px or 20, pred,
+								search_radius_px=80, depth_tol_mm=30
+							)
+							if exp_r is not None: self.calib_radius_px = exp_r
 
-							meta["meas_px"] = tuple(cxy)
-							meta["state"] = self.ekf.x.tolist()
-							self.event.emit(f"Ball detected at {tuple(cxy)} via {self.detector_mode}")
+							if cxy is not None and depth_mm is not None:
+								cx, cy = cxy
+								self.ball_depth_mm = float(depth_mm)
+								self.pos_hist.append((cx, cy))
+								self.hit_streak += 1
+								self.miss_streak = 0
+								meta["meas_px"] = (cx, cy)
+								meta["pred_px"] = (int(pred[0]), int(pred[1]))
+								meta["meas_r"] = exp_r
+								meta["xyz"] = xyz
 
-							if show_bgr is not None and self.view_mode != "Fast":
-								dx, dy = _map_px_for_display(self.rot_k, cx, cy, base_w, base_h)
-								cv2.circle(show_bgr, (int(dx), int(dy)), int(r_px or 20), (0,255,0), 2)
-						else:
-							# not detected this frame; nothing else
-							pass
+								if show_bgr is not None and self.view_mode != "Fast":
+									dx, dy = _map_px_for_display(self.rot_k, cx, cy, base_w, base_h)
+									cv2.circle(show_bgr, (int(dx), int(dy)), int(r_px), (255,0,0), 2)
 
-					else:
-						# Predict
-						self.ekf.predict()
-						p_pred = self.ekf.x[:3].tolist()
-						try:
-							pred_px = rs.rs2_project_point_to_pixel(self.intrinsics, p_pred)
-						except Exception:
-							pred_px = self.ball_centers_px[-1] if self.ball_centers_px else (base_w//2, base_h//2)
-						pred_px = (int(np.clip(pred_px[0],0,base_w-1)), int(np.clip(pred_px[1],0,base_h-1)))
-						meta["pred_px"] = pred_px
-						meta["state"] = self.ekf.x.tolist()
+								# Validate when streak is long enough
+								if self.hit_streak >= self.VALIDATION_MIN_HITS:
+									self.det_state = "TRACKING"
+									self.validated_detection = True
 
-						exp_r_px = int(self.calib_radius_px or 20)
-						centre_info, depth_mm_found = self._focus_detect(
-							depth_u16, self.ball_depth_mm or self.calib_depth_mm or 1000.0,
-							exp_r_px, pred_px
-						)
+									# Start review now; flush prebuffer
+									if self.enable_record and self.review and (not self.review.active):
+										self.review.start()
+										try:
+											for (db_u16, db_meta) in list(self._prebuf):
+												self.review.tick(db_u16, db_meta)
+										except Exception:
+											pass
 
-						if centre_info is not None and depth_mm_found is not None:
-							cx, cy = centre_info
-							depth_m = depth_mm_found / 1000.0
-							meas_p3d = rs.rs2_deproject_pixel_to_point(self.intrinsics, [float(cx), float(cy)], float(depth_m))
-							meas_p3d = np.asarray(meas_p3d, float)
-							self.ekf.update_xyz(meas_p3d, gate_alpha=GATE_ALPHA)
+									self.event.emit("BALL DETECTED!")  # one-time
+							else:
+								self.miss_streak += 1
 
-							self.ball_depth_mm = depth_mm_found
-							self.ball_centers_px.append((cx, cy)); self.ball_centers_px = self.ball_centers_px[-2:]
-							self.undetected_count = 0
+							# Time out PENDING if we haven’t validated in time or too many misses
+							if (time.time() - self.detect_started_t) > self.PENDING_TIMEOUT_S or self.miss_streak >= self.PENDING_MISS_LIMIT:
+								self.det_state = "IDLE"
+								self.validated_detection = False
+								self.hit_streak = 0
+								self.miss_streak = 0
+								self.pos_hist.clear()
+								self.v_hist.clear()
 
-							# Intercept + comms
-							n_use = np.asarray(self.plane_n, float).reshape(3) if self.plane_n is not None else np.asarray((0,-1,0), float)
-							d_use = float(self.plane_d) if self.plane_d is not None else float(1)
-							t_hit, p_hit = self.ekf.predict_intercept_with_plane(n_use, d_use, t_max=2.0)
+						# ---- STATE: TRACKING (validated) ----
+						elif self.det_state == "TRACKING":
+							# normal (tighter) search
+							if len(self.pos_hist) >= 2:
+								(x1, y1), (x2, y2) = self.pos_hist[-2], self.pos_hist[-1]
+								pred = (x2 + (x2 - x1), y2 + (y2 - y1))
+							else:
+								pred = self.pos_hist[-1]
 
-							if t_hit is not None and p_hit is not None:
-								now = time.time()
-								if (authority == "LIVE") and self.itc_pub and (now - self.last_pub_ts) >= IPC_MIN_PERIOD_S:
-									try:
-										self.itc_pub.publish(x_mm=float(p_hit[0])*1000.0,
-															y_mm=float(p_hit[1])*1000.0,
-															t_hit_s=float(t_hit),
-															source="tracker")
-										self.last_pub_ts = now
-									except Exception as e:
-										self.event.emit(f"[IPC] publish failed: {e}")
+							# ramp tolerances: tighter after a few frames
+							age = len(self.pos_hist)
+							if age < 6:
+								srch, tol = 60, 25
+							else:
+								srch, tol = 40, 15
 
-								if (authority == "LIVE") and self.send_to_arduino:
-									self.serial_sender.send(p_hit[0], p_hit[1], t_hit)
+							cxy, depth_mm, exp_r, xyz = self._dt_depth_focus(
+								depth_u16, self.ball_depth_mm, self.calib_radius_px or 20, pred,
+								search_radius_px=srch, depth_tol_mm=tol
+							)
+							if exp_r is not None: self.calib_radius_px = exp_r
 
-								meta["intercept_t"] = float(t_hit)
-								meta["intercept_xyz"] = [float(p_hit[0]), float(p_hit[1]), float(p_hit[2])]
+							if cxy is not None and depth_mm is not None:
+								cx, cy = cxy
+								self.ball_depth_mm = float(depth_mm)
+								self.pos_hist.append((cx, cy))
+								self.miss_streak = 0
+								meta["meas_px"] = (cx, cy)
+								meta["pred_px"] = (int(pred[0]), int(pred[1]))
+								meta["meas_r"] = exp_r
+								meta["xyz"] = xyz
+								
+								if show_bgr is not None and self.view_mode != "Fast":
+									dx, dy = _map_px_for_display(self.rot_k, cx, cy, base_w, base_h)
+									cv2.circle(show_bgr, (int(dx), int(dy)), int(r_px), (0,255,0), 2)
 
-							meta["meas_px"] = (cx, cy)
+							else:
+								self.miss_streak += 1
+								if self.miss_streak >= self.LOSE_AFTER_MISSES:
+									# start post-roll then drop back to IDLE
+									if self.enable_record and self.review and self.review.active:
+										self._postroll_until = time.time() + 1.0
+									self.det_state = "IDLE"
+									self.validated_detection = False
+									self.hit_streak = 0
+									self.miss_streak = 0
+									self.pos_hist.clear()
+									self.v_hist.clear()
+									self.target_depth = None
+					# else:
+					# 	# ===== Tracking =====
+					# 	if not self.detected:
+					# 		# seed by chosen detector
+					# 		cxy = r_px = depth_m = p3d = None
+					# 		if self.detector_mode == "depth_roi":
+					# 			cxy, r_px, depth_m = self._detect_depth_roi_only(depth_u16)
+					# 			if cxy is not None:
+					# 				p3d = np.asarray(rs.rs2_deproject_pixel_to_point(self.intrinsics, [float(cxy[0]), float(cxy[1])], float(depth_m)), float)
+					# 		elif self.detector_mode == "roi_3d_cluster":
+					# 			cxy, r_px, depth_mm_hint, p3d = self._detect_roi_3d_cluster(depth_u16)
+					# 			depth_m = (depth_mm_hint/1000.0) if depth_mm_hint else None
+					# 		else:  # "hybrid_2d3d"
+					# 			cxy, r_px, depth_m, p3d = self._detect_hybrid_2d3d(depth_u16)
 
-							if show_bgr is not None and self.view_mode != "Fast":
-								mx, my = meta["meas_px"]
-								dx, dy = _map_px_for_display(self.rot_k, mx, my, base_w, base_h)
-								cv2.circle(show_bgr, (int(dx), int(dy)), int(exp_r_px), (0,255,0), 2)
-								px, py = pred_px
-								dx, dy = _map_px_for_display(self.rot_k, px, py, base_w, base_h)
-								cv2.circle(show_bgr, (int(dx), int(dy)), SEARCH_RADIUS_PX, (255,255,255), 1, lineType=cv2.LINE_AA)
+					# 		if cxy is not None and p3d is not None and depth_m is not None:
+					# 			cx, cy = cxy
+					# 			self.ball_depth_mm = depth_m * 1000.0
+					# 			self.calib_radius_px = r_px or self.calib_radius_px or 20
+					# 			self.calib_depth_mm = self.ball_depth_mm
 
-						else:
-							self.undetected_count += 1
-							if self.undetected_count > 10:
-								# begin post-roll if we were recording
-								if self.enable_record and self.review and self.review.active:
-									self._postroll_until = time.time() + 1.0  # 1s tail
-								self.detected = False
-								self.ekf = None
-								self.ball_centers_px.clear()
-								self.undetected_count = 0
-								self.event.emit("Ball lost.")
+					# 			# EKF with correct gravity vector: g = -9.81 * n̂
+					# 			if self.plane.n is not None: n_up = np.asarray(self.plane.n, float).reshape(3)
+					# 			else: n_up = np.asarray([0,1,0], float).reshape(3)
+					# 			g_vec = -9.81 * n_up
+					# 			self.ekf = EKF3DDrag(dt=EKF_DT, g=g_vec, beta_drag=BETA_DRAG, Q_pos=Q_POS, Q_vel=Q_VEL, R_xyz=R_XYZ)
+					# 			self.ekf.initialize(p3d, v_xyz=None)
+
+					# 			self.ball_centers_px = [tuple(cxy)]
+					# 			self.detected = True
+					# 			self.undetected_count = 0
+
+					# 			if self.enable_record:
+					# 				self.review.start()
+					# 				# Pre-roll: dump last 1s from prebuffer
+					# 				try:
+					# 					for (db_u16, db_meta) in list(self._prebuf):
+					# 						self.review.tick(db_u16, db_meta)
+					# 				except Exception:
+					# 					pass
+
+					# 			meta["meas_px"] = tuple(cxy)
+					# 			meta["state"] = self.ekf.x.tolist()
+					# 			# self.event.emit(f"Ball detected at {tuple(cxy)} via {self.detector_mode}")
+
+					# 			if show_bgr is not None and self.view_mode != "Fast":
+					# 				dx, dy = _map_px_for_display(self.rot_k, cx, cy, base_w, base_h)
+					# 				cv2.circle(show_bgr, (int(dx), int(dy)), int(r_px or 20), (0,255,0), 2)
+					# 		else:
+					# 			# not detected this frame; nothing else
+					# 			pass
+
+					# 	else:
+					# 		# Predict
+					# 		self.ekf.predict()
+					# 		p_pred = self.ekf.x[:3].tolist()
+					# 		try:
+					# 			pred_px = rs.rs2_project_point_to_pixel(self.intrinsics, p_pred)
+					# 		except Exception:
+					# 			pred_px = self.ball_centers_px[-1] if self.ball_centers_px else (base_w//2, base_h//2)
+					# 		pred_px = (int(np.clip(pred_px[0],0,base_w-1)), int(np.clip(pred_px[1],0,base_h-1)))
+					# 		meta["pred_px"] = pred_px
+					# 		meta["state"] = self.ekf.x.tolist()
+
+					# 		exp_r_px = int(self.calib_radius_px or 20)
+					# 		centre_info, depth_mm_found = self._focus_detect(
+					# 			depth_u16, self.ball_depth_mm or self.calib_depth_mm or 1000.0,
+					# 			exp_r_px, pred_px
+					# 		)
+
+					# 		if centre_info is not None and depth_mm_found is not None:
+					# 			cx, cy = centre_info
+					# 			depth_m = depth_mm_found / 1000.0
+					# 			meas_p3d = rs.rs2_deproject_pixel_to_point(self.intrinsics, [float(cx), float(cy)], float(depth_m))
+					# 			meas_p3d = np.asarray(meas_p3d, float)
+					# 			self.ekf.update_xyz(meas_p3d, gate_alpha=GATE_ALPHA)
+
+					# 			self.ball_depth_mm = depth_mm_found
+					# 			self.ball_centers_px.append((cx, cy)); self.ball_centers_px = self.ball_centers_px[-2:]
+					# 			self.undetected_count = 0
+
+					# 			# Intercept + comms
+					# 			n_use = np.asarray(self.plane.n, float).reshape(3) if self.plane.n is not None else np.asarray((0,-1,0), float)
+					# 			d_use = float(self.plane.d) if self.plane.d is not None else float(1)
+					# 			t_hit, p_hit = self.ekf.predict_intercept_with_plane(n_use, d_use, t_max=2.0)
+
+					# 			if t_hit is not None and p_hit is not None:
+					# 				now = time.time()
+					# 				if (authority == "LIVE") and self.itc_pub and (now - self.last_pub_ts) >= IPC_MIN_PERIOD_S:
+					# 					try:
+					# 						self.itc_pub.publish(x_mm=float(p_hit[0])*1000.0,
+					# 											y_mm=float(p_hit[1])*1000.0,
+					# 											t_hit_s=float(t_hit),
+					# 											source="tracker")
+					# 						self.last_pub_ts = now
+					# 					except Exception as e:
+					# 						self.event.emit(f"[IPC] publish failed: {e}")
+
+					# 				if (authority == "LIVE") and self.send_to_arduino:
+					# 					self.serial_sender.send(p_hit[0], p_hit[1], t_hit)
+
+					# 				meta["intercept_t"] = float(t_hit)
+					# 				meta["intercept_xyz"] = [float(p_hit[0]), float(p_hit[1]), float(p_hit[2])]
+
+					# 			meta["meas_px"] = (cx, cy)
+
+					# 			if show_bgr is not None and self.view_mode != "Fast":
+					# 				mx, my = meta["meas_px"]
+					# 				dx, dy = _map_px_for_display(self.rot_k, mx, my, base_w, base_h)
+					# 				cv2.circle(show_bgr, (int(dx), int(dy)), int(exp_r_px), (0,255,0), 2)
+					# 				px, py = pred_px
+					# 				dx, dy = _map_px_for_display(self.rot_k, px, py, base_w, base_h)
+					# 				cv2.circle(show_bgr, (int(dx), int(dy)), SEARCH_RADIUS_PX, (255,255,255), 1, lineType=cv2.LINE_AA)
+
+					# 		else:
+					# 			self.undetected_count += 1
+					# 			if self.undetected_count > 10:
+					# 				# begin post-roll if we were recording
+					# 				if self.enable_record and self.review and self.review.active:
+					# 					self._postroll_until = time.time() + 1.0  # 1s tail
+					# 				self.detected = False
+					# 				self.validated_detection = False
+					# 				self.ekf = None
+					# 				self.ball_centers_px.clear()
+					# 				self.undetected_count = 0
+					# 				self.event.emit("Ball lost.")
 
 					self._prebuf.append((depth_u16.copy(), meta.copy()))
 
@@ -479,12 +627,14 @@ class CameraWorker(QtCore.QThread):
 						else:
 							# normal ticking while recording (during pre/detect/track)
 							self.review.tick(depth_u16, meta)
+				
+				self.fast_status.emit(True, self.validated_detection)
 			
 			if (show_bgr is not None) and (self.view_mode != "Fast"):
 				now_emit = time.time()
 				if (now_emit - self._last_emit_ts) >= (1.0 / self.display_hz):
 					self._last_emit_ts = now_emit
-					self.frame.emit(bgr_np_to_qimage(show_bgr))
+					self.frame.emit(bgr_np_to_qimage(show_bgr))		
 
 			# FPS Calculation
 			now = time.time()
@@ -572,8 +722,16 @@ class CameraWorker(QtCore.QThread):
 				keep_every=1,
 				depth_scale=self.depth_scale,
 				intrinsics=self.intrinsics,
+				detect_type=self.detector_mode,
 				out_dir=REVIEW_OUT_DIR
 			)
+
+			if self.plane is not None:
+				try:
+					self.review.set_table_plane(self.plane, self.roi_dict, self.detector_mode)
+				except Exception as e:
+					print(e)
+					pass
 
 			# EXPLORE LATER
 			# RealSense post-processing filters to reduce speckle & holes
@@ -641,27 +799,6 @@ class CameraWorker(QtCore.QThread):
 			# 	self._last_cloud = None
 
 	# ---------- Detection helpers ----------
-	def _global_detect(self, depth_u16):
-		# circle-ish region between 0.5–3.0m
-		depth_mm = depth_u16 * self.depth_scale * 1000.0
-		mask = ((depth_mm > 500) & (depth_mm < 3000)).astype(np.uint8)*255
-		mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN, np.ones((5,5),np.uint8))
-		contours, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
-
-		best = None; best_circ = 0.0; min_circ = 0.7
-		for cnt in contours:
-			if cv2.contourArea(cnt) < 50: continue
-			(x,y), r = cv2.minEnclosingCircle(cnt)
-			if r < INIT_MIN_RADIUS_PX: continue
-			area = cv2.contourArea(cnt); per = cv2.arcLength(cnt, True)
-			circ = 4*math.pi*area/(per*per) if per>0 else 0.0
-			if circ < min_circ or circ <= best_circ: continue
-			m = np.zeros_like(depth_u16, np.uint8); cv2.drawContours(m,[cnt],0,255,-1)
-			vals = depth_mm[m==255]; vals = vals[vals>0]
-			if vals.size == 0: continue
-			best = ((int(x),int(y)), int(r), float(np.median(vals))/1000.0)
-			best_circ = circ
-		return best
 
 	def _focus_detect(self, depth_u16, ball_depth_mm, expected_radius_px, prediction_xy):
 		depth_mm = depth_u16 * self.depth_scale * 1000.0
@@ -697,19 +834,6 @@ class CameraWorker(QtCore.QThread):
 				found_depth_mm = float(np.median(vals))
 			return found_center, found_depth_mm
 		return None, None
-
-	# def _plane_cam_vectors(self):
-	# 	po = self.plane_overlay
-	# 	if not po or not po.get("visible", True):
-	# 		return None
-
-	# 	p0 = np.asarray(po["p0"], float).reshape(3)
-	# 	u  = np.asarray(po["u"],  float).reshape(3)
-	# 	v  = np.asarray(po["v"],  float).reshape(3)
-	# 	w  = float(po.get("width_m", 0.7))
-	# 	l  = float(po.get("length_m", 0.7))
-
-	# 	return p0, u, v, w, l
 	
 	# ----------- Detectors ---------------
 	def _detect_hybrid_2d3d(self, depth_u16, pred_px=None, expected_r_px=20, depth_mm_hint=None):
@@ -848,10 +972,10 @@ class CameraWorker(QtCore.QThread):
 		return np.column_stack([X, Y, Z])
 	
 	def _roi_polygon_mask(self, shape_hw):
-		po = self.plane_overlay
+		po = self.plane
 		if not po or not self.intrinsics:
 			return None
-		p0 = po['p0']; u = po['u']; v = po['v']; w = po['width_m']; l = po['length_m']
+		p0 = self.plane.p0; u = self.plane.u; v = self.plane.v; w = self.plane.width_m; l = self.plane.length_m
 		poly = plane_poly_px_from_overlay(p0, u, v, w, l, self.intrinsics).astype(np.int32)
 		mask = np.zeros(shape_hw, np.uint8)
 		cv2.fillPoly(mask, [poly], 255)
@@ -874,6 +998,72 @@ class CameraWorker(QtCore.QThread):
 				return None
 			return self._last_cloud.copy()
 	
+	# ===== depth_track-style helpers =====
+	def _dt_detect_circle_in_depth(self, depth_u16):
+		depth_mm = depth_u16 * self.depth_scale * 1000.0
+		mask = np.zeros_like(depth_u16, np.uint8)
+
+		np.putmask(mask, 
+			 ((depth_mm > self.depth_band[0]) & 
+	 		  (depth_mm < self.depth_band[1])), 255)
+
+		mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN, np.ones((5,5), np.uint8))
+		cnts, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+
+		best = None; best_circ = 0.0; min_circ = 0.2; best_xyz = None
+		for cnt in cnts:
+			(cx, cy), r = cv2.minEnclosingCircle(cnt)
+			P_cam = depth_px_to_world(depth_u16, cx, cy, self.depth_scale, self.intrinsics, k=1)
+			in_roi, _ = _roi_mask_points_world(P_cam, self.plane, self.roi_dict)
+			
+			if np.any(in_roi):
+				# print('SOMETHING')
+				area = cv2.contourArea(cnt)
+				per = cv2.arcLength(cnt, True)
+				circ = 4*np.pi*area/(per*per) if per>0 else 0.0
+				if circ <= min_circ or circ <= best_circ: continue
+				m = np.zeros_like(depth_u16, np.uint8)
+				cv2.drawContours(m, [cnt], 0, 255, -1)
+				vals = depth_mm[m==255]; vals = vals[vals>0]
+				if vals.size == 0: continue
+				best = ((int(cx),int(cy)), int(r), float(np.median(vals)))
+				best_xyz = P_cam
+				best_circ = circ
+		return best, best_xyz  # (center(x,y), radius_px, depth_mm) or None
+
+	def _dt_depth_focus(self, depth_u16, ball_depth_mm, expected_r_px, pred_xy, search_radius_px=200, depth_tol_mm=15):
+		depth_mm = depth_u16 * self.depth_scale * 1000.0
+		band = ((depth_mm > (ball_depth_mm - depth_tol_mm)) &
+				(depth_mm < (ball_depth_mm + depth_tol_mm))).astype(np.uint8)*255
+
+		h, w = depth_u16.shape
+		px = int(np.clip(pred_xy[0], 0, w-1)); py = int(np.clip(pred_xy[1], 0, h-1))
+		disc = np.zeros_like(band); cv2.circle(disc, (px,py), int(search_radius_px), 255, -1)
+		mask = cv2.bitwise_and(band, disc)
+
+		cnts, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+		best_cnt, best_score, found_cxy, found_xyz = None, 1e9, None, None
+		for c in cnts:
+			area = cv2.contourArea(c)
+			if area < 100: continue
+			(x,y), r = cv2.minEnclosingCircle(c)
+			P_cam = depth_px_to_world(depth_u16, x, y, self.depth_scale, self.intrinsics, k=1)
+			if r <= 0: continue
+			roundness = area/(np.pi*(r**2))
+			if roundness < 0.4: continue
+			err = abs(r - expected_r_px)
+			if err < best_score:
+				best_score = err; best_cnt = c; found_cxy = (int(x), int(y)); found_xyz = P_cam
+
+		if best_cnt is None or found_cxy is None:
+			return None, None, None, None
+
+		m = np.zeros_like(mask); cv2.drawContours(m, [best_cnt], -1, 255, -1)
+		vals = depth_mm[m==255]
+		vals = vals[(vals > (ball_depth_mm - depth_tol_mm)) & (vals < (ball_depth_mm + depth_tol_mm))]
+		if vals.size == 0: return None, None, None
+		return found_cxy, float(np.median(vals)), r, found_xyz
+
 	# ---------- Request reconfiguration ----------
 	@QtCore.pyqtSlot(bool, bool, bool)
 	def request_reconfig(self, want_depth: bool, want_rgb: bool, fast_mode: bool):
@@ -960,8 +1150,35 @@ class MainWindow(QtWidgets.QMainWindow):
 		root.addLayout(spaced)
 
 		# --- Camera status + Streams + Detector (one compact card, no separate header) ---
+		status_row = QtWidgets.QHBoxLayout()
+		status_row.setSpacing(8)
+		
 		self.cam_status = QtWidgets.QLabel("Camera: …")
-		root.addWidget(self.cam_status)
+		status_row.addWidget(self.cam_status, 1)  # stretch factor 1
+		
+		# Fast mode indicator (small colored circle)
+		self.fast_indicator = QtWidgets.QLabel()
+		self.fast_indicator.setFixedSize(12, 12)
+		self.fast_indicator.setStyleSheet(
+			"QLabel { "
+			"background-color: #333; "
+			"border-radius: 6px; "
+			"border: 1px solid #555; "
+			"}"
+		)
+		self.fast_indicator.setToolTip("Fast mode status indicator")
+		self.fast_indicator.hide()  # Hidden by default
+		status_row.addWidget(self.fast_indicator)
+		
+		root.addLayout(status_row) 
+
+		self.worker.fast_status.connect(self.on_fast_status)
+    
+		# Add blink timer
+		self.fast_blink_timer = QtCore.QTimer()
+		self.fast_blink_timer.setInterval(400)  # Blink every 400ms
+		self.fast_blink_timer.timeout.connect(self._toggle_fast_blink)
+		self._fast_blink_state = False
 
 		row_streams = QtWidgets.QHBoxLayout()
 		row_streams.setSpacing(6)
@@ -1026,11 +1243,31 @@ class MainWindow(QtWidgets.QMainWindow):
 		# row_colour.setSpacing(6)
 		row_colour.addWidget(QtWidgets.QLabel("Colour by"))
 		self.cb_colour_by = QtWidgets.QComboBox()
-		self.cb_colour_by.addItems(["ROI", "Depth"])
+		self.cb_colour_by.addItems(["Depth Band", "JET", "ROI"])
 		row_colour.addWidget(self.cb_colour_by, 1)
 
 		self.btn_rotate90 = QtWidgets.QPushButton("Rotate 90°")
 		self.btn_rotate90.setToolTip("Rotate output image 90° clockwise")
+
+		band_layout = QtWidgets.QHBoxLayout()
+		self.band_slider = RangeSlider(QtCore.Qt.Horizontal)
+
+		self.band_slider.setMinimum(0)
+		self.band_slider.setMaximum(5000)
+		self.band_slider.setLowerValue(500)
+		self.band_slider.setUpperValue(3000)
+		
+		self.lbl_band_lo = QtWidgets.QLabel(f"{self.band_slider.lowerValue()} mm")
+		self.lbl_band_hi = QtWidgets.QLabel(f"{self.band_slider.upperValue()} mm")
+		for w in (self.lbl_band_lo, self.lbl_band_hi):
+			w.setAlignment(QtCore.Qt.AlignCenter)
+		band_layout.addWidget(self.lbl_band_lo)
+		band_layout.addWidget(self.band_slider)
+		band_layout.addWidget(self.lbl_band_hi)
+
+		self.band_slider.lowerValueChanged.connect(lambda _: self._apply_band_range())
+		self.band_slider.upperValueChanged.connect(lambda _: self._apply_band_range())
+		self._apply_band_range()
 
 		over_card = CollapsibleCard("OVERLAYS", parent=panel, start_collapsed=True)
 		over_card._button.setSizePolicy(QtWidgets.QSizePolicy.Expanding, QtWidgets.QSizePolicy.Fixed)
@@ -1039,6 +1276,7 @@ class MainWindow(QtWidgets.QMainWindow):
 		over_layout.addLayout(row_over)
 		over_layout.addLayout(row_colour)
 		over_layout.addWidget(self.btn_rotate90)
+		over_layout.addLayout(band_layout)
 		root.addWidget(over_card)
 
 		def _apply_overlay_toggles():
@@ -1046,9 +1284,11 @@ class MainWindow(QtWidgets.QMainWindow):
 			self.worker.draw_roi   = self.chk_draw_roi.isChecked()
 			# Colour by dropdown: ROI vs Depth
 			sel = self.cb_colour_by.currentText()
-			self.worker.colour_roi = (sel == "ROI")
-			if self.worker.colour_roi:
+			self.worker.colour_by = sel
+			if sel == "ROI":
 				self.worker.set_enable_pointcloud(True)
+			else:
+				self.worker.set_enable_pointcloud(False)
 
 		self.chk_draw_plane.toggled.connect(_apply_overlay_toggles)
 		self.chk_draw_roi.toggled.connect(_apply_overlay_toggles)
@@ -1107,6 +1347,8 @@ class MainWindow(QtWidgets.QMainWindow):
 		self.btn_gantry.clicked.connect(self._open_gantry_wizard)
 		self.btn_manip.clicked.connect(self._open_ARM_Wizard)
 
+		panel.setFixedWidth(360) 
+
 		dock.setWidget(panel)
 
 		# keep current behavior bindings
@@ -1126,10 +1368,33 @@ class MainWindow(QtWidgets.QMainWindow):
 		self.worker.start()
 
 	def closeEvent(self, e):
+		self.set_sliders_json()
 		self.worker.stop()
 		self.worker.wait(1500)
 		return super().closeEvent(e)
 	
+	def set_sliders_json(self, path=None):
+		try_path = os.path.join(os.getcwd(), "Ball_Tracking/plane_wizard_state.json")
+
+		state = None; chosen = None
+		if try_path and os.path.isfile(try_path):
+			try:
+				with open(try_path, "r", encoding="utf-8") as f:
+					state = json.load(f); chosen = try_path
+			except Exception: state = None; chosen = None
+	
+		if not state:
+			self.on_event("Plane config: no JSON found.")
+			return
+
+		state["depth_band"] = {"min": self.worker.depth_band[0], "max": self.worker.depth_band[1]}
+
+		tmp = try_path + ".tmp"
+		with open(tmp, "w", encoding="utf-8") as f:
+			json.dump(state, f, indent=2)
+		os.replace(tmp, try_path)
+
+
 	def _load_plane_from_json(self, path=None):
 		try_path = os.path.join(os.getcwd(), "Ball_Tracking/plane_wizard_state.json")
 
@@ -1153,34 +1418,21 @@ class MainWindow(QtWidgets.QMainWindow):
 
 		pl = state.get("plane")
 		if pl:
-			po = {
-				"p0": pl.get("p0", [0,0,1]),
-				"u":  pl.get("u",  [1,0,0]),
-				"v":  pl.get("v",  [0,0,1]),
-				"normal": pl.get("normal", [1,0,0]),
-				"width_m":  float(pl.get("width_m", 0.7)),
-				"length_m": float(pl.get("length_m", 0.7)),
-				"visible":  bool(pl.get("visible", visible)),
-				"flip_n": flip_n,
-			}
-			self.worker.plane_overlay = po
-
 			n = np.asarray(pl.get("normal", [0,1,0]), float).reshape(3)
 			p0 = np.asarray(pl.get("p0", [0,0,1]), float).reshape(3)
+			u = np.asarray(pl.get("u",  [1,0,0]), float).reshape(3)
+			v = np.asarray(pl.get("v",  [0,0,1]), float).reshape(3)
+			wid = float(pl.get("width_m", 0.7))
+			len = float(pl.get("length_m", 0.7))
+			vis = bool(pl.get("visible", visible))
 
-			n_norm = np.linalg.norm(n)
-			if n_norm > 1e-9:
-				n = n / n_norm
+			self.worker.plane = TablePlane(n, p0, u, v, wid, len, vis, flip_n)
 
-			d = -float(n @ p0)
-			self.worker.plane_n = n
-			self.worker.plane_d = d
-
-			self.on_event(f"Plane set: n={n.round(3).tolist()}, d={d:.3f}, size=({po['width_m']:.3f},{po['length_m']:.3f})m, visible={po['visible']}")
+			self.on_event(f"Plane set: n={n.round(3).tolist()}, size=({wid:.3f},{len:.3f})m, visible={vis}")
 		else:
-			self.worker.plane_overlay = None
-			self.worker.plane_n = None
-			self.worker.plane_d = None
+			self.worker.plane = None
+			self.worker.plane.n = None
+			self.worker.plane.d = None
 
 		roi = state.get("roi", {})
 		if roi:
@@ -1192,6 +1444,15 @@ class MainWindow(QtWidgets.QMainWindow):
 				"y_min": float(roi.get("y_min", 0.0)),
 				"y_max": float(roi.get("y_max", 0.2))
 			}
+		
+		depth_range = state.get("depth_band", {})
+		if depth_range:
+			min_d = depth_range.get("min", 500)
+			max_d = depth_range.get("max", 3000)
+			self.worker.depth_band = [min_d, max_d]
+			self.band_slider.setLowerValue(min_d)
+			self.band_slider.setUpperValue(max_d)
+			self._apply_band_range()
 
 	def _on_plane_cfg_changed(self, path):
 		# Re-arm watcher (Windows sometimes drops it after a change)
@@ -1203,11 +1464,8 @@ class MainWindow(QtWidgets.QMainWindow):
 		self._load_plane_from_json()
 
 	def _enter_review(self, path: str):
-		# if self.review_page.load_video(path):
-		# self.review_page.set_table_plane_from_overlay(self.plane_overlay.copy())
-		# self.worker.stop()        # stop live worker while reviewing
 		self.worker.track = False
-		self.worker.wait(1500)
+		# self.worker.wait(1500)
 		self.stack.setCurrentIndex(1)
 		self.findChild(QtWidgets.QDockWidget, "rightDock").hide()
 
@@ -1339,6 +1597,19 @@ class MainWindow(QtWidgets.QMainWindow):
 			btn.clicked.connect(clicked_slot)
 		return btn
 
+	def _apply_band_range(self):
+		lo = int(self.band_slider.lowerValue())
+		hi = int(self.band_slider.upperValue())
+		self.lbl_band_lo.setText(f"{lo} mm")
+		self.lbl_band_hi.setText(f"{hi} mm")
+
+		self.worker.depth_band = [min(lo, hi), max(lo, hi)]
+
+		try:
+			self.worker.requestRepaint()
+		except Exception:
+			pass
+
 	def _open_gantry_wizard(self):
 		self.on_event("Launching Gantry Wizard…")
 		# TODO: hook into your gantry simulation entrypoint here
@@ -1366,11 +1637,64 @@ class MainWindow(QtWidgets.QMainWindow):
 		ts = time.strftime("%H:%M:%S")
 		self.log.appendPlainText(f"[{ts}] {msg}")
 	
+	@QtCore.pyqtSlot(bool, bool)
+	def on_fast_status(self, active, tracking):
+		"""Update fast mode indicator based on status."""
+		if not active:
+			# Not in fast mode - hide indicator and stop blinking
+			self.fast_indicator.hide()
+			self.fast_blink_timer.stop()
+			return
+		
+		# Show indicator
+		self.fast_indicator.show()
+		
+		if tracking:
+			# Solid green when tracking
+			self.fast_blink_timer.stop()
+			self.fast_indicator.setStyleSheet(
+				"QLabel { "
+				"background-color: #00ff00; "
+				"border-radius: 6px; "
+				"border: 1px solid #00cc00; "
+				"}"
+			)
+			self.fast_indicator.setToolTip("Fast mode: TRACKING")
+		else:
+			# Blinking red when active but not tracking
+			if not self.fast_blink_timer.isActive():
+				self.fast_blink_timer.start()
+			self.fast_indicator.setToolTip("Fast mode: SEARCHING")
+
+	def _toggle_fast_blink(self):
+		"""Toggle the fast mode indicator between red and dim."""
+		self._fast_blink_state = not self._fast_blink_state
+		
+		if self._fast_blink_state:
+			# Bright red
+			self.fast_indicator.setStyleSheet(
+				"QLabel { "
+				"background-color: #ff0000; "
+				"border-radius: 6px; "
+				"border: 1px solid #cc0000; "
+				"}"
+			)
+		else:
+			# Dim red
+			self.fast_indicator.setStyleSheet(
+				"QLabel { "
+				"background-color: #660000; "
+				"border-radius: 6px; "
+				"border: 1px solid #440000; "
+				"}"
+			)
+	
 
 # def predict_radius(calib_r_px, calib_depth_mm, current_depth_mm):
 # 	if current_depth_mm <= 0 or calib_depth_mm is None or calib_r_px is None:
 # 		return int(calib_r_px or INIT_SEARCH_CIRCLE_PX)
 # 	return int(calib_r_px * (calib_depth_mm / current_depth_mm))
+
 
 def main():
 	app = QtWidgets.QApplication(sys.argv)

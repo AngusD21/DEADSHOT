@@ -554,7 +554,7 @@ def _apply_overlays(img_bgr, intrinsics, po, draw_plane, draw_roi, roi_dict):
 	return img_bgr
 
 def _compute_cloud(depth_frame, cloud, need_roi):
-	if cloud is not None or not need_roi:
+	if cloud is not None or need_roi != 'ROI':
 		return cloud
 	try:
 		pc_local = rs.pointcloud()
@@ -566,10 +566,11 @@ def _compute_cloud(depth_frame, cloud, need_roi):
 	except Exception:
 		return None
 
-def _roi_colouring(depth_u16, intrinsics, cloud, po, need_roi, roi_dict, scale):
+def _roi_colouring(depth_u16, intrinsics, cloud, po, need_roi, roi_dict, scale, target_mm, tol_mm, band_mm):
 	im = None
 	if depth_u16 is not None:
-		if need_roi: im = _render_interest_region_from_cloud(depth_u16, intrinsics, cloud, po, scale, roi_dict)
+		if need_roi == 'ROI': im = _render_interest_region_from_cloud(depth_u16, intrinsics, cloud, po, scale, roi_dict)
+		elif need_roi == 'Depth Band': im =_depth_greyscale_banded(depth_u16, scale, target_mm, tol_mm, band_mm)
 		else: im = colourise_depth(depth_u16, scale)
 	return im
 
@@ -588,3 +589,40 @@ def _valid_frame(f):
 
 def _as_np(f):
 	return np.asanyarray(f.get_data()) if _valid_frame(f) else None
+
+def _depth_greyscale_banded(depth_u16, depth_scale, target_mm, tol_mm, band_mm):
+
+	d_mm = depth_u16.astype(np.float32) * (depth_scale * 1000.0)
+	band = []
+	if not target_mm or target_mm <= 0:
+		lo_mm, hi_mm = band_mm
+		band = (d_mm >= lo_mm) & (d_mm <= hi_mm)
+		g = np.zeros_like(d_mm, np.float32)
+		if np.any(band):
+			vals = d_mm[band]
+			lo = np.nanpercentile(vals, 2.0)
+			hi = np.nanpercentile(vals, 98.0)
+			rng = max(1e-6, hi - lo)
+			g[band] = np.clip((d_mm[band] - lo) / rng, 0.0, 1.0)
+	else:
+		band = (d_mm >= (target_mm - tol_mm)) & (d_mm <= (target_mm + tol_mm))
+		if np.any(band):
+			vals = d_mm[band]
+			lo = np.nanpercentile(vals, 2.0)
+			hi = np.nanpercentile(vals, 98.0)
+			rng = max(1e-6, hi - lo)
+			g = np.zeros_like(d_mm, np.float32)
+			g[band] = np.clip((d_mm[band] - lo) / rng, 0.0, 1.0)
+		else:
+			g = np.zeros_like(d_mm, np.float32)
+
+	g8 = (g * 255.0).astype(np.uint8)
+	cm = cv2.COLORMAP_VIRIDIS
+	colour = cv2.applyColorMap(g8, cm)
+
+	if np.any(band):
+		mask = band.astype(np.uint8)[..., None]  # (H,W,1) in {0,1}
+		colour = colour * mask
+
+	return colour
+

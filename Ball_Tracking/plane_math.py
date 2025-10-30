@@ -11,6 +11,30 @@ class TablePlane:
 	u: np.ndarray   # unit axis 1 on plane
 	v: np.ndarray   # unit axis 2 on plane
 
+	def __init__(self, n, p0, u, v, width_m, length_m, visible=True, flip_n=False):
+		n = np.asarray(n, float).reshape(3,)
+		u = np.asarray(u, float).reshape(3,)
+		v = np.asarray(v, float).reshape(3,)
+
+		if np.linalg.norm(n) > 1e-9:
+			n = n / np.linalg.norm(n)
+		if np.linalg.norm(u) > 1e-9:
+			u = u / np.linalg.norm(u)
+		if np.linalg.norm(v) > 1e-9:
+			v = v / np.linalg.norm(v)
+
+		self.n  = n
+		self.u  = u
+		self.v  = v
+		self.p0 = np.asarray(p0, float).reshape(3,)
+		self.d  = -float(n @ self.p0)
+		self.width_m = width_m
+		self.length_m = length_m
+		self.visible = visible 
+		self.flip_n = flip_n
+
+		self.R_w = self.R_plane_to_world()
+
 	# Signed height above plane (meters)
 	def height(self, p: np.ndarray) -> float:
 		return float(self.n @ p + self.d)
@@ -22,6 +46,47 @@ class TablePlane:
 		p_proj = p - h * self.n
 		rel = p_proj - self.p0
 		return float(self.u @ rel), float(self.v @ rel)
+	
+	def R_plane_to_world(self) -> np.ndarray:
+		"""Rotation from plane frame → world frame. Columns are [u, n, v] in world."""
+		u = self.u / (np.linalg.norm(self.u) + 1e-12)
+		n = self.n / (np.linalg.norm(self.n) + 1e-12)
+		v = self.v / (np.linalg.norm(self.v) + 1e-12)
+		return np.column_stack([u, n, v])  # 3x3
+
+	def t_plane_to_world(self) -> np.ndarray:
+		"""Translation of plane origin in world (i.e., p0 in world coords)."""
+		return np.asarray(self.p0, dtype=float).reshape(3,)
+
+	def R_world_to_plane(self) -> np.ndarray:
+		"""Rotation from world frame → plane frame."""
+		return self.R_plane_to_world().T  # inverse of column-axes rotation
+
+	def t_world_to_plane(self) -> np.ndarray:
+		"""Translation that maps world points into plane frame."""
+		Rwp = self.R_world_to_plane()
+		p0 = self.t_plane_to_world()
+		return (-Rwp @ p0).reshape(3,)
+
+	def T_plane_to_world(self) -> np.ndarray:
+		"""4x4 SE(3) from plane → world."""
+		R = self.R_plane_to_world(); t = self.t_plane_to_world()
+		T = np.eye(4, dtype=float); T[:3,:3] = R; T[:3,3] = t
+		return T
+
+	def T_world_to_plane(self) -> np.ndarray:
+		"""4x4 SE(3) from world → plane."""
+		R = self.R_world_to_plane(); t = self.t_world_to_plane()
+		T = np.eye(4, dtype=float); T[:3,:3] = R; T[:3,3] = t
+		return T
+
+	# Handy one-shot: world point → (U,N,V) in plane frame
+	def world_to_plane_coords(self, P_world: np.ndarray) -> np.ndarray:
+		"""Return (U,N,V) components for 3D point(s) in world."""
+		P = np.asarray(P_world, float).reshape(-1,3)
+		D = P - self.p0.reshape(1,3)
+		R = self.R_plane_to_world()          # columns [u n v]
+		return D @ R                          # (N,3): [U, N, V]
 #===========================================================	
 
 def _plane_R_from_base_and_loc(_pl_R_base, _pl_yaw, _pl_pitch, _pl_roll, flip_n=False):
@@ -321,6 +386,15 @@ def roi_box_edges_px_from_overlay(*, p0, u, v, n, width_m, length_m, intr, y_min
 	edges = [(0,1),(1,2),(2,3),(3,0),(4,5),(5,6),(6,7),(7,4),(0,4),(1,5),(2,6),(3,7)]
 	return px, edges
 
+def _roi_mask_points_world(P_cam, p, r):
+	y_min = r["y_min"]
+	y_max = r["y_max"]
+	x     = r["x_extend"]
+	z     = r["z_extend"]
+	mx    = r["mirror_x"]
+	mz    = r["mirror_z"]
+	return roi_mask_points_world(P_cam, p.p0, p.u, p.v, p.n, p.width_m, p.length_m, y_min, y_max, x, z, mx, mz)
+
 def roi_mask_points_world(pts, p0, u, v, n, width_m, length_m, y_min, y_max, x_extend, z_extend, mirror_x, mirror_z):
 	P = np.asarray(pts, float)
 	p0 = np.asarray(p0, float); u = np.asarray(u, float); v = np.asarray(v, float); n = np.asarray(n, float)
@@ -351,7 +425,7 @@ def roi_mask_points_world(pts, p0, u, v, n, width_m, length_m, y_min, y_max, x_e
 	y1 = max(float(y_min), float(y_max))
 
 	inside = (U >= u_min) & (U <= u_max) & (V >= v_min) & (V <= v_max) & (N >= y0) & (N <= y1)
-	return inside
+	return inside, uvn
 
 def plane_poly_px_from_overlay(p0, u, v, width_m, length_m, intr):
 	corners = plane_corners_world_from_overlay(p0, u, v, width_m, length_m)
@@ -506,7 +580,7 @@ def overlay_plane_and_roi_on_bgr_po(bgr, intr, po, roi_dict, show_plane, show_ro
 	mirror_x = roi_dict["mirror_x"]
 	mirror_z = roi_dict["mirror_z"]
 	
-	return overlay_plane_and_roi_on_bgr(bgr, intr, po["p0"], po["u"], po["v"], po["normal"], po["width_m"], po["length_m"], y_min, y_max, 
+	return overlay_plane_and_roi_on_bgr(bgr, intr, po.p0, po.u, po.v, po.n, po.width_m, po.length_m, y_min, y_max, 
 								x_extend, z_extend, mirror_x, mirror_z, 
 								show_plane, show_roi)
 	
@@ -593,17 +667,17 @@ def _render_interest_region_from_cloud(depth_u16, intr, xyz_full, po, depth_scal
 	# Plane/ROI params
 	if not po:
 		return out
-	p0 = np.asarray(po["p0"], float)
-	u  = np.asarray(po["u"],  float)
-	v  = np.asarray(po["v"],  float)
-	n  = np.asarray(po["normal"], float)
+	p0 = np.asarray(po.p0, float)
+	u  = np.asarray(po.u,  float)
+	v  = np.asarray(po.v,  float)
+	n  = np.asarray(po.n, float)
 	# if po["flip_n"]: n = -n
 
-	width_m  = float(po.get("width_m",  0.7))
-	length_m = float(po.get("length_m", 0.7))
+	width_m  = po.width_m
+	length_m = po.length_m
 
 	# --- World-space ROI mask over full cloud ---
-	inside_full = roi_mask_points_world(
+	inside_full, _ = roi_mask_points_world(
 		xyz_full, p0, u, v, n,
 		width_m, length_m,
 		roi_y_min, roi_y_max,
@@ -636,6 +710,59 @@ def _render_interest_region_from_cloud(depth_u16, intr, xyz_full, po, depth_scal
 	out = cv2.addWeighted(overlay, 0.35, out, 0.65, 0.0)
 
 	return out
+
+
+def sample_depth_m(depth_u16: np.ndarray, x: float, y: float, depth_scale: float, k: int = 1):
+    """
+    Median depth at (x,y) over a (2k+1)^2 window, in METERS.
+    Returns None if no valid depth in the window.
+    """
+    h, w = depth_u16.shape
+    xi, yi = int(round(x)), int(round(y))
+    if xi < 0 or yi < 0 or xi >= w or yi >= h:
+        return None
+    x0, x1 = max(0, xi - k), min(w, xi + k + 1)
+    y0, y1 = max(0, yi - k), min(h, yi + k + 1)
+    patch = depth_u16[y0:y1, x0:x1].astype(np.float32)
+    patch = patch[patch > 0]  # remove invalid zeros
+    if patch.size == 0:
+        return None
+    return float(np.median(patch) * depth_scale)  # meters
+
+
+def backproject_px_to_cam(x: float, y: float, Z_m: float, K) -> np.ndarray:
+    """
+    Back-project one pixel (x,y) with depth Z (meters) to camera 3D (meters).
+    Camera frame: +Z forward, origin at pinhole.
+    """
+    X = (x - K.ppx) / K.fx * Z_m
+    Y = (y - K.ppy) / K.fy * Z_m
+    return np.array([X, Y, Z_m], dtype=np.float32)
+
+
+def cam_to_world(P_cam: np.ndarray, R_wc: np.ndarray | None, t_wc: np.ndarray | None) -> np.ndarray:
+    """
+    Convert camera->world if extrinsics are provided.
+    Use R_wc (3x3) = rotation from camera to world, and t_wc (3,) in meters.
+    If you instead have world->camera (R_cw, t_cw), convert via:
+      R_wc = R_cw.T
+      t_wc = -R_cw.T @ t_cw
+    """
+    if R_wc is None or t_wc is None:
+        return P_cam
+    return (R_wc @ P_cam) + t_wc.reshape(3,)
+
+
+def depth_px_to_world(depth_u16, x, y, depth_scale, K, k: int = 1):
+    """
+    One-call helper: (x,y) + depth -> (P_cam, P_world). Returns (None, None) if no depth.
+    """
+    Z_m = sample_depth_m(depth_u16, x, y, depth_scale, k=k)
+    if Z_m is None:
+        return None
+    P_cam = backproject_px_to_cam(x, y, Z_m, K)
+    # P_w   = cam_to_world(P_cam, R_wc, t_wc)
+    return P_cam
 
 
 def colourise_depth(depth_u16, depth_scale, clip_mm=(400, 3000), use_auto_percentiles=False):

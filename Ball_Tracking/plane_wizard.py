@@ -972,7 +972,7 @@ class PlaneSetupWizard(QtWidgets.QWidget):
 			R = _plane_R_from_base_and_loc(self._pl_R_base, self._pl_yaw, self._pl_pitch, self._pl_roll, self.flip_n)
 			p0c = _plane_p0_from_base_and_loc(R, self._pl_off_local, self._pl_p0_base)
 			u_cur, n_cur, v_cur = R[:,0], R[:,1], R[:,2]
-			self.plane = TablePlane(n=n_cur/np.linalg.norm(n_cur), d=-(n_cur @ p0c), p0=p0c, u=u_cur/np.linalg.norm(u_cur), v=v_cur/np.linalg.norm(v_cur))
+			self.plane = TablePlane(n=n_cur/np.linalg.norm(n_cur), p0=p0c, u=u_cur/np.linalg.norm(u_cur), v=v_cur/np.linalg.norm(v_cur), width_m=self.pl_size_x, length_m=self.pl_size_z)
 			self._update_plane_draw()
 			self._update_global_axes()
 
@@ -1175,7 +1175,7 @@ class PlaneSetupWizard(QtWidgets.QWidget):
 		R = _plane_R_from_base_and_loc(self._pl_R_base, self._pl_yaw, self._pl_pitch, self._pl_roll, self.flip_n)
 		p0 = _plane_p0_from_base_and_loc(R, self._pl_off_local, self._pl_p0_base)
 		u, n, v = R[:,0], R[:,1], R[:,2]
-		self.plane = TablePlane(n=n, d=-(n @ p0), p0=p0, u=u, v=v)
+		self.plane = TablePlane(n=n, p0=p0, u=u, v=v, width_m=self.pl_size_x, length_m=self.pl_size_z)
 		self._update_plane_draw()
 
 	def _update_plane_draw(self):
@@ -1252,7 +1252,7 @@ class PlaneSetupWizard(QtWidgets.QWidget):
 		self._pl_yaw = 0.0; self._pl_pitch = 0.0; self._pl_roll = 0.0
 
 		# Create/refresh the TablePlane and draw
-		self.plane = TablePlane(n=n, d=-(n @ c_patch), p0=c_patch, u=u, v=v)
+		self.plane = TablePlane(n=n, p0=c_patch, u=u, v=v, width_m=self.pl_size_x, length_m=self.pl_size_z)
 		self._update_plane_from_ui()
 
 		QtWidgets.QToolTip.showText(self.mapToGlobal(QtCore.QPoint(0,0)),
