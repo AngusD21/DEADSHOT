@@ -8,7 +8,7 @@ from PyQt5 import QtCore, QtGui, QtWidgets
 import pyqtgraph as pg
 import pyqtgraph.opengl as gl
 
-from Ball_Tracking.graphics_objects import AspectImageView, AxisGlyph, CollapsibleCard, bgr_np_to_qimage
+from Ball_Tracking.graphics_objects import AspectImageView, AxisGlyph, CollapsibleCard, TimelineBar, bgr_np_to_qimage
 from Ball_Tracking.plane_math import (
 	_roi_mask_points_world,
 	colourise_depth,
@@ -153,74 +153,73 @@ class ReviewCapture:
 			return
 
 		timestamp = time.strftime("%Y%m%d_%H%M%S")
-		sess_dir  = os.path.join(self.out_dir, f"session_{timestamp}")
+		sess_dir = os.path.join(self.out_dir, f"session_{timestamp}")
 		os.makedirs(sess_dir, exist_ok=True)
 
-		# Ensure we have a meta[0] to write globals into
-		if len(self.meta) == 0:
-			self.meta = [ {} ]
-		m0 = self.meta[0]
+		# Build session header on meta[0] (without clobbering existing per-frame keys)
+		if len(self.meta) > 0:
+			m0 = self.meta[0]
+			# Always keep the original per-frame keys; just add defaults if missing
+			m0.setdefault("depth_scale", float(self.depth_scale))
+			m0.setdefault("detect_type", str(self.detect_type))
+			intr_json = _coerce_intrinsics_for_json(self.intrinsics)
+			if intr_json: m0.setdefault("intrinsics", intr_json)
 
-		# ---- GLOBALS (overwrite to be safe) ----
-		m0["depth_scale"] = float(self.depth_scale)
-		m0["detect_type"] = str(self.detect_type)
+			# Table plane / ROI / mode (only once)
+			if getattr(self, "_plane", None):
+				pl = self._plane  # TablePlane object (copy assigned in set_table_plane)
+				m0.setdefault("pl_p0", list(map(float, pl.p0)))
+				m0.setdefault("pl_u",  list(map(float, pl.u)))
+				m0.setdefault("pl_v",  list(map(float, pl.v)))
+				m0.setdefault("pl_n",  list(map(float, pl.n)))
+				# width/length may be attributes on your TablePlane; guard if absent
+				if hasattr(pl, "width_m"):  m0.setdefault("pl_w", float(pl.width_m))
+				if hasattr(pl, "length_m"): m0.setdefault("pl_l", float(pl.length_m))
 
-		if hasattr(self.intrinsics, "fx"):
-			m0["intrinsics"] = {
-				"fx": float(self.intrinsics.fx),
-				"fy": float(self.intrinsics.fy),
-				"ppx": float(getattr(self.intrinsics, "ppx", getattr(self.intrinsics, "cx", 0.0))),
-				"ppy": float(getattr(self.intrinsics, "ppy", getattr(self.intrinsics, "cy", 0.0))),
-			}
+			if getattr(self, "_roi", None):
+				for k in ("y_min","y_max","x_extend","z_extend","mirror_x","mirror_z"):
+					if k in self._roi: m0.setdefault(k, _json_clean(self._roi[k]))
 
-		# Plane (accepts TablePlane or dict-like)
-		if self._plane:
-			plane = self._plane
+			if self.mode: m0["mode"] = self.mode
 
-			p0 = plane.p0
-			u  = plane.u
-			v  = plane.v
-			n  = plane.n
-			w  = plane.width_m
-			l  = plane.length_m	
+			# Session stats
+			m0["detected_frame_count"] = int(self.detected_frame_count)
+			m0["saved_frame_count"] = int(len(self.frames))
+			m0["fps_saved"] = float(self.fps)
 
-			if p0 is not None and u is not None and v is not None and n is not None:
-				m0["pl_p0"] = [float(p0[0]), float(p0[1]), float(p0[2])]
-				m0["pl_u"]  = [float(u[0]),  float(u[1]),  float(u[2])]
-				m0["pl_v"]  = [float(v[0]),  float(v[1]),  float(v[2])]
-				m0["pl_n"]  = [float(n[0]),  float(n[1]),  float(n[2])]
-			if w is not None: m0["pl_w"] = float(w)
-			if l is not None: m0["pl_l"] = float(l)
-
-		# ROI (if provided)
-		if self._roi:
-			for k in ("y_min","y_max","x_extend","z_extend","mirror_x","mirror_z"):
-				if k in self._roi:
-					m0[k] = self._roi[k]
-		if self.mode:
-			m0["mode"] = self.mode
-
-		# Stats
-		m0["detected_frame_count"] = int(self.detected_frame_count)
-		m0["saved_frame_count"]    = int(len(self.frames))
-		m0["fps_saved"]            = float(self.fps)
-
-		# ---- FILE OUTPUTS ----
-		# depth frames (npz)
+		# Depth stack
 		if len(self.frames) > 0:
 			depth_npz = os.path.join(sess_dir, "depth_frames.npz")
 			arr = np.stack(self.frames, axis=0).astype(np.uint16)
 			np.savez_compressed(depth_npz, depth_u16=arr)
 
-		# meta (write AFTER enriching m0)
+		# Clean and write meta.json (preserve every per-frame key incl. EKF fields)
 		meta_path = os.path.join(sess_dir, "meta.json")
+		# Lightweight EKF summary across frames (presence of ekf_state indicates EKF active)
+		ekf_active = 0
+		ekf_pred_cnt = 0
+		intercepts = 0
+		for md in self.meta:
+			if isinstance(md, dict):
+				if "ekf_state" in md: ekf_active += 1
+				if "ekf_pred" in md: ekf_pred_cnt += 1
+				if "intercept_t" in md and md["intercept_t"] is not None: intercepts += 1
+		summary = {
+			"ekf_active_frames": ekf_active,
+			"ekf_pred_frames": ekf_pred_cnt,
+			"intercepts_predicted": intercepts,
+		}
+		# Embed the summary in meta[0] (don’t overwrite if caller already set)
+		if len(self.meta) > 0:
+			self.meta[0].setdefault("session_summary", summary)
+
 		with open(meta_path, "w", encoding="utf-8") as f:
-			json.dump(self.meta, f, indent=2)
+			json.dump(_json_clean(self.meta), f, indent=2)
 
 		print(f"[REVIEW] Saved {len(self.frames)} frames ({self.detected_frame_count} detected) to {sess_dir}")
 		print(f"[REVIEW] Metadata saved to {meta_path}")
 
-		# reset
+		# Reset capture
 		self.active = False
 		self.frames.clear()
 		self.meta.clear()
@@ -250,8 +249,11 @@ class ReviewWizard(QtWidgets.QWidget):
 
 		# Accumulate state
 		self.accumulate_enabled = True
+		self.history_len = 50
+		self._hist_balls = [] 
+		self._hist_traj3d = []
+		self._traj_items = []  
 		self.fade_enabled = True
-		self.history_len = 200  # max frames to keep for onion-skin
 
 		self._build_ui()
 		self._wire_events()
@@ -339,10 +341,12 @@ class ReviewWizard(QtWidgets.QWidget):
 		ctrl.addWidget(self.lbl_time)
 		left.addLayout(ctrl)
 
+		self.timeline = TimelineBar()
 		self.scrub = QtWidgets.QSlider(QtCore.Qt.Horizontal)
 		self.scrub.setRange(0, 0)
 		self.scrub.setSingleStep(1)
 		left.addWidget(self.scrub)
+		left.addWidget(self.timeline) 
 
 		# Right panel
 		right_panel = QtWidgets.QFrame(); right_panel.setObjectName("ReviewRightPanel")
@@ -379,10 +383,11 @@ class ReviewWizard(QtWidgets.QWidget):
 		# Toggles
 		self.chk_plane   = QtWidgets.QCheckBox("Draw table plane")
 		self.chk_path    = QtWidgets.QCheckBox("Draw predicted path")
-		self.chk_ghost   = QtWidgets.QCheckBox("Draw ball ghost (pos+radius)")
+		self.chk_draw_balls   = QtWidgets.QCheckBox("Draw ball")
 		self.chk_accum   = QtWidgets.QCheckBox("Accumulate (onion-skin)")
 		self.chk_fade   = QtWidgets.QCheckBox("Fade by distance")
-		for c in (self.chk_plane, self.chk_path, self.chk_ghost, self.chk_accum, self.chk_fade):
+		self.chk_track   = QtWidgets.QCheckBox("Track Ball")
+		for c in (self.chk_plane, self.chk_path, self.chk_draw_balls, self.chk_accum, self.chk_fade, self.chk_track):
 			c.setChecked(True)
 			f.addRow(c)
 		right.addWidget(opts)
@@ -415,8 +420,9 @@ class ReviewWizard(QtWidgets.QWidget):
 		# repaint on toggles
 		self.cmb_colour.currentIndexChanged.connect(lambda _: self.render_current())
 		self.chk_plane.toggled.connect(lambda _: self.render_current())
+		self.chk_track.toggled.connect(lambda _: self.render_current())
 		self.chk_path.toggled.connect(lambda _: self.render_current())
-		self.chk_ghost.toggled.connect(lambda _: self.render_current())
+		self.chk_draw_balls.toggled.connect(lambda _: self.render_current())
 		self.chk_accum.toggled.connect(self._on_accum_toggled)
 		self.chk_fade.toggled.connect(self._on_fade_toggled)
 
@@ -510,8 +516,8 @@ class ReviewWizard(QtWidgets.QWidget):
 
 		# Show first frame and full redraw
 		self.cur_idx = 0
-		self._show_video_frame(0)
 		self.render_current()
+		self._refresh_timeline()
 
 	def _load_depth_pack(self, path: str):
 		"""Load depth frames from NPZ or NPY. Returns (N,H,W) uint16 or None."""
@@ -570,6 +576,23 @@ class ReviewWizard(QtWidgets.QWidget):
 		idx = max(0, min(idx, len(self.data.meta)-1))
 		return self.data.meta[idx] or {}
 
+	def _refresh_timeline(self):
+		flags = []
+		total = 0
+		if self.data and self.data.depth_frames is not None:
+			total = int(self.data.depth_frames.shape[0])
+		for i in range(total):
+			m = self._meta_at(i) or {}
+			# EKF “prediction present”
+			has_pred = (m.get("ekf_pred") is not None)
+			# “actual detection present”
+			has_det  = (m.get("meas_px") is not None)
+			flags.append((bool(has_pred), bool(has_det)))
+
+		if hasattr(self, "timeline") and self.timeline is not None:
+			self.timeline.set_flags(flags)
+			self.timeline.set_index(self.cur_idx)
+
 	# ---------------- Playback ----------------
 	def _fps(self) -> float:
 		if self.cap is None:
@@ -613,6 +636,7 @@ class ReviewWizard(QtWidgets.QWidget):
 
 		total = self.data.depth_frames.shape[0]
 		self._update_time_label(self.cur_idx, total)
+		self.timeline.set_index(self.cur_idx)
 
 	def _update_time_label(self, idx: int, total: int):
 		fps = self._fps()
@@ -640,6 +664,32 @@ class ReviewWizard(QtWidgets.QWidget):
 		return super().keyPressEvent(e)
 
 	# ---------------- Overlays (Video) ----------------
+	def _trajectory_pixels_for_frame(self, idx: int) -> Optional[np.ndarray]:
+		"""
+		Returns Nx2 int pixel coords for the EKF-predicted path for frame idx.
+		Accepts:
+		- 'trajectory_px' as Nx2 (already pixels)  -> used directly
+		- 'trajectory_px' as Nx3 (3D points)      -> projected via intrinsics
+		"""
+		m = self._meta_at(idx) or {}
+		traj = m.get("trajectory_px") or m.get("predicted_path_px")
+		if not isinstance(traj, (list, tuple)) or not traj:
+			return None
+
+		arr = np.asarray(traj, dtype=float)
+		H, W = (self.data.depth_frames[idx].shape if self.data.depth_frames is not None else (480, 640))
+
+		# Already pixel coordinates?
+		if arr.ndim == 2 and arr.shape[1] == 2:
+			uv = arr
+		# 3D -> project to pixels (assumes world==camera for review, same as plane corners)
+		elif arr.ndim == 2 and arr.shape[1] == 3 and (self.data.intrinsics is not None):
+			uv = project_points_px(arr, self.data.intrinsics)
+		else:
+			return None
+
+		return _clip_poly_to_image(uv, W, H)
+
 	def _make_base_image(self, idx: int) -> np.ndarray:
 		if self.data.depth_frames is None:
 			return np.zeros((480,640,3), np.uint8)
@@ -670,66 +720,69 @@ class ReviewWizard(QtWidgets.QWidget):
 
 		mode = self.cmb_colour.currentText()
 
-		if mode == "Ball Points":
-			# determine center + radius
-			meas = m.get("meas_px")
-			r = int(m.get("pred_r_px") or m.get("exp_r_px") or 20)
-			if meas is not None:
-				cx, cy = int(meas[0]), int(meas[1])
-				# blue disc tint
-				mask = np.zeros((H, W), np.uint8)
-				cv2.circle(mask, (cx, cy), max(3, r), 255, -1, lineType=cv2.LINE_AA)
-				blue = np.zeros_like(img); blue[:,:,0] = 255  # BGR: blue channel
-				img = np.where(mask[...,None] > 0, blue, img)
-		elif mode == "Region":
-			# tint ROI pixels green
-			if self.data.table_plane is not None and self.data.intrinsics is not None and hasattr(self.data, "roi_uv") and self.data.roi_uv:
-				# project current frame to plane once to build a mask
-				intr = self.data.intrinsics
-				scale = float(self.data.depth_scale or 0.001)
-				depth_u16 = self.data.depth_frames[idx]
-				P = _depth_to_points(depth_u16, intr, scale, 2)
-				if P is not None and P.size:
-					pl = self.data.table_plane
-					u_hat = pl.u / (np.linalg.norm(pl.u)+1e-9)
-					v_hat = pl.v / (np.linalg.norm(pl.v)+1e-9)
-					D = P - pl.p0[None,:]
-					U = D @ u_hat
-					V = D @ v_hat
-					from matplotlib.path import Path as MplPath
-					poly = np.asarray(self.data.roi_uv, float)
-					inside = MplPath(poly).contains_points(np.c_[U, V])  # boolean over valid points only
+		if mode == "Region":
+			h, w = img.shape[:2]
+			depth = self.data.depth_frames[idx]
+			intr  = self.data.intrinsics
+			scale = float(self.data.depth_scale or 0.001)
+			P = _depth_to_points(depth, intr, scale, decimate=None)
+			inside_full, _ = _roi_mask_points_world(P, self.data.table_plane, self.data._roi)
+			# img[inside_full,:3] = [0.2, 1.0, 0.2]
+			pts_in = P[inside_full]
+			px, valid = project_points_px_masked(pts_in, intr)
+			px = px[valid]
+			if px.size == 0:
+				pass
 
-					# map back to image (valid points correspond to non-zero depth)
-					depth_u16 = self.data.depth_frames[idx]
-					valid = (depth_u16 > 0).reshape(-1)
-					mask_flat = np.zeros(valid.shape[0], np.uint8)
-					mask_flat[valid] = inside.astype(np.uint8)
-					mask = mask_flat.reshape(depth_u16.shape)
+			# Build/clean a pixel mask
+			xs = np.clip(px[:, 0], 0, w - 1)
+			ys = np.clip(px[:, 1], 0, h - 1)
+			mask = np.zeros((h, w), np.uint8)
+			mask[ys, xs] = 255
 
-					green = np.zeros_like(img); green[:,:,1] = 255
-					img = np.where(mask[...,None] > 0, green, img)
+			# --- Green overlay (alpha blend) ---
+			overlay = img.copy()
+			overlay[mask > 0] = (0, 255, 0)
+			img = cv2.addWeighted(overlay, 1, img, 0.65, 0.0)
+			
+		elif mode == "Ball Points":
+			depth = self.data.depth_frames[idx]
+			intr  = self.data.intrinsics
+			scale = float(self.data.depth_scale or 0.001)
+			P = _depth_to_points(depth, intr, scale, decimate=None)  # full res for tight mask
 
-		# Onion-skin/ghost overlays remain as you had:
-		j0 = 0 if self.chk_accum.isChecked() else idx
+			# Map points to pixel index so we can recolour the image
+			H, W = depth.shape
+			px_all, valid = project_points_px_masked(P, intr)
+			p_ball, r_m, is_meas = self._ball_state_world(idx)
+
+			if p_ball is not None and r_m is not None:
+				# distance in 3D to ball centre
+				D = np.linalg.norm(P - p_ball.reshape(1,3), axis=1)
+				sel = valid & (D <= (2.0 * r_m))
+				ii = sel.nonzero()[0]
+				# paint selected pixels bright blue
+				for k in ii:
+					x, y = px_all[k,0], px_all[k,1]
+					if 0 <= x < W and 0 <= y < H:
+						img[y, x] = (255, 200, 50)  # BGR cyan-ish; tweak to taste
+
+
+		j0 = 0 if self.accumulate_enabled else idx
 		j1 = idx
 		total = max(1, j1 - j0 + 1)
-		for t in range(j0, j1+1):
-			mm = self._meta_at(t) or {}
-			age = (j1 - t)
-			alpha = max(0.15, 1.0 - (age / max(1.0, total)))
-			# measured center dot
-			meas = mm.get("meas_px") or mm.get("ball_px")
-			if meas is not None:
-				cx, cy = int(meas[0]), int(meas[1])
-				cv2.circle(img, (cx, cy), 3, (0, int(255*alpha), 0), 2, lineType=cv2.LINE_AA)
-			# ghost circle
-			if self.chk_ghost.isChecked():
-				pred_px = mm.get("pred_px")
-				pred_r  = mm.get("pred_r_px") or mm.get("pred_radius_px")
-				if pred_px is not None and pred_r is not None:
-					g = int(220*alpha)
-					cv2.circle(img, (int(pred_px[0]), int(pred_px[1])), int(pred_r), (g,g,g), 1, lineType=cv2.LINE_AA)
+
+		# Balls
+		if self.chk_draw_balls.isChecked():
+			for t in range(j0, j1+1):
+				age = (j1 - t)
+				alpha = max(0.15, 1.0 - (age / max(1.0, total)))
+				# measured center dot
+				p_ball, r_m, is_meas = self._ball_state_world(t)
+				if p_ball is not None:
+					cx, cy = project_points_px(np.asarray([p_ball]), self.data.intrinsics)[0]
+					color = (255,220,80, alpha) if is_meas else (180,180,255, alpha)  # measured vs predicted
+					cv2.circle(img, (int(cx), int(cy)), 6, color, 2, lineType=cv2.LINE_AA)
 
 		# Plane & predicted path overlays on the current frame
 		if self.data.table_plane is not None and self.data.intrinsics is not None:
@@ -749,20 +802,22 @@ class ReviewWizard(QtWidgets.QWidget):
 				for i in range(4):
 					p1 = tuple(uv[i]); p2 = tuple(uv[(i+1)%4])
 					cv2.line(img, p1, p2, (180,180,255), 1, lineType=cv2.LINE_AA)
-				# axes cross at p0
-				# cross = pl.p0[None,:] + 0.04*np.array([[+1,0,0],[-1,0,0],[0,0,+1],[0,0,-1]], float)
-				# uvc = project_points_px(cross, K).astype(int)
-				# for u,v in uvc:
-				# 	cv2.drawMarker(img, (u, v), (180,180,255), markerType=cv2.MARKER_TILTED_CROSS, markerSize=10, thickness=1)
 
 			# Predicted path in pixels (project pred_world if present)
 			if self.chk_path.isChecked():
-				path3d = self._get_path_segment_up_to(idx)
-				if path3d:
-					P = np.asarray(path3d, float)
-					uv = project_points_px(P, K).astype(int)
-					for i in range(len(uv)-1):
-						cv2.line(img, tuple(uv[i]), tuple(uv[i+1]), (200,200,200), 1, lineType=cv2.LINE_AA)
+				traj_px = self._trajectory_pixels_for_frame(idx)
+				if traj_px is not None and len(traj_px) >= 2:
+					# faint-to-strong gradient left->right in time
+					N = len(traj_px)
+					for i in range(N-1):
+						p1 = (int(traj_px[i,0]),   int(traj_px[i,1]))
+						p2 = (int(traj_px[i+1,0]), int(traj_px[i+1,1]))
+						# Fade older segments a bit
+						t = (i+1)/float(N)
+						c = int(120 + 100*t)  # 120→220
+						cv2.line(img, p1, p2, (c, 255, 255), 2, lineType=cv2.LINE_AA)  # BGR: cyan-ish
+					# Optional: mark the final predicted point
+					cv2.circle(img, (int(traj_px[-1,0]), int(traj_px[-1,1])), 3, (255, 255, 255), -1, lineType=cv2.LINE_AA)
 		else:
 			print(self.data.table_plane, self.data.intrinsics)
 
@@ -772,15 +827,28 @@ class ReviewWizard(QtWidgets.QWidget):
 			self.lbl_video.width(), self.lbl_video.height(),
 			QtCore.Qt.KeepAspectRatio, QtCore.Qt.SmoothTransformation))
 	
-	def _redraw_projected_from_depth(self, idx: int, pts_plane: Optional[np.ndarray]):
-		if pts_plane is None or pts_plane.size == 0:
-			for it in (self.sp_uv, self.sp_un, self.sp_vn):
-				it.setData([], [])
-			for it in (self.curve_uv, self.curve_un, self.curve_vn):
-				it.setData([], [])
-			return
+	def _redraw_projected_from_depth(self, idx: int):
+		depth_ok = self.data.depth_frames is not None and 0 <= idx < self.data.depth_frames.shape[0]
+		intr = self.data.intrinsics or Intrinsics(fx=600.0, fy=600.0, cx=320.0, cy=240.0)
+		scale = float(self.data.depth_scale or 0.001)
 
-		U, N, V = pts_plane[:,0], pts_plane[:,1], pts_plane[:,2]
+		if hasattr(self, "_frame_meshes") and self._frame_meshes:
+			for it in self._frame_meshes:
+				try: self.view3d.removeItem(it)
+				except Exception: pass
+			self._frame_meshes.clear()
+
+		if not depth_ok:
+			# show empty but do not return early
+			self.gl_cloud.setData(pos=np.zeros((0,3)))
+			self.gl_path.setData(pos=np.zeros((0,3)))
+			print("[3D] Missing depth frame or idx OOB")
+			return None
+
+		depth_u16 = self.data.depth_frames[idx]
+		P = _depth_to_points(depth_u16, intr, scale, 2)
+
+		U, N, V = P[:,0], P[:,1], P[:,2]
 
 		# base greyscale
 		brushes = pg.mkBrush(230, 230, 230, 230)
@@ -853,6 +921,12 @@ class ReviewWizard(QtWidgets.QWidget):
 		intr = self.data.intrinsics or Intrinsics(fx=600.0, fy=600.0, cx=320.0, cy=240.0)
 		scale = float(self.data.depth_scale or 0.001)
 
+		if hasattr(self, "_frame_meshes") and self._frame_meshes:
+			for it in self._frame_meshes:
+				try: self.view3d.removeItem(it)
+				except Exception: pass
+			self._frame_meshes.clear()
+
 		if not depth_ok:
 			# show empty but do not return early
 			self.gl_cloud.setData(pos=np.zeros((0,3)))
@@ -861,8 +935,8 @@ class ReviewWizard(QtWidgets.QWidget):
 			return None
 
 		depth_u16 = self.data.depth_frames[idx]
-		P = _depth_to_points(depth_u16, intr, scale, 2)
-		if P is None or P.size == 0:
+		P_w = _depth_to_points(depth_u16, intr, scale, 2)
+		if P_w is None or P_w.size == 0:
 			self.gl_cloud.setData(pos=np.zeros((0,3)))
 			self.gl_path.setData(pos=np.zeros((0,3)))
 			print("[3D] No valid points from depth")
@@ -870,8 +944,8 @@ class ReviewWizard(QtWidgets.QWidget):
 
 		# Colouring
 		mode = self.cmb_colour.currentText()
-		rgba = np.ones((P.shape[0], 4), float)
-		inside_full, P = _roi_mask_points_world(P, self.data.table_plane, self.data._roi)
+		rgba = np.ones((P_w.shape[0], 4), float)
+		inside_full, P = _roi_mask_points_world(P_w, self.data.table_plane, self.data._roi)
 
 		if mode == "Depth":
 			z = P[:,2].astype(np.float32)
@@ -886,14 +960,20 @@ class ReviewWizard(QtWidgets.QWidget):
 			rgba[inside_full,:3] = [0.2, 1.0, 0.2]
 
 		elif mode == "Ball Points":
-			rgba[inside_full,:3] = [0.2, 1.0, 0.2]
+			p_ball, r_m, is_meas = self._ball_state_world(idx)
+			p_ball_local = (p_ball - self.data.table_plane.p0[None,:]) @ self.data.table_plane.R_w
+
+			if p_ball_local is not None and np.isfinite(r_m) and r_m > 0:
+				D = np.linalg.norm(P - p_ball_local.reshape(1,3), axis=1)
+				sel = D <= (2.0 * r_m)
+				rgba[sel, :3] = [0.2, 0.8, 1.0]    # bright blue
+				rgba[~sel, :3] = [0.58, 0.58, 0.58]
 		
 		if self.fade_enabled:
-			p0 = self.data.table_plane.p0
-			r = np.linalg.norm(P - p0[None, :], axis=1)
+			r = np.linalg.norm(P, axis=1)
 			# 0m→1.0, 8m→~0.1 (tweak floor if you want)
 			a = 1.0 - (r / 3.0)
-			a = np.clip(a, 0.1, 0.6)
+			a = np.clip(a, 0.1, 0.9)
 			a[inside_full] = 1.0
 			rgba[:,3] = a
 
@@ -901,41 +981,88 @@ class ReviewWizard(QtWidgets.QWidget):
 
 		# 3D path
 		if self.chk_path.isChecked():
-			path_pts = self._get_path_segment_up_to(idx)
-			if path_pts:
-				self.gl_path.setData(pos=np.asarray(path_pts, float))
+			traj = self._ekf_traj_world(idx, True)
+			if traj is not None and traj.size:
+				traj = self._cut_above_plane(traj)
+				self.gl_path.setData(pos=traj.astype(float), color=(0.3, 1.0, 1.0, 0.9), width=2.0)
 			else:
 				self.gl_path.setData(pos=np.zeros((0,3)))
+
+			# Onion-skin previous trajectories
+			if self.accumulate_enabled and self._hist_traj3d:
+				# we will display up to K most-recent previous trajs (exclude current push)
+				hist = self._hist_traj3d[:-1] if len(self._hist_traj3d) > 0 else []
+				K = min(30, len(hist))
+				show = hist[-K:]      
+				self._ensure_traj_pool(K)
+				# fade older further (front = newest)
+				for i, pts in enumerate(reversed(show)):
+					t = i / max(1, K-1)
+					alpha = 0.15 + 0.55*(1.0 - t) 
+					pts_cut = self._cut_above_plane(pts)
+					self._set_traj_item(self._traj_items[i], pts_cut, alpha)
+			else:
+				self._ensure_traj_pool(0)
 		else:
-			self.gl_path.setData(pos=np.zeros((0,3)))
+			self._ensure_traj_pool(0)
+
+		# --- Ball spheres: current + accumulate ---
+		if self.chk_draw_balls.isChecked():
+			p_ball, r_m, is_meas = self._ball_state_world(idx)
+			if p_ball is not None:
+				p_ball_local = (p_ball - self.data.table_plane.p0) @ self.data.table_plane.R_w
+				if p_ball_local is not None and np.isfinite(r_m) and r_m > 0:
+					self._draw_ball_sphere(p_ball_local, r_m, (0.2,0.9,1.0,0.8) if is_meas else (0.6,0.8,1.0,0.6))
+
+			if self.accumulate_enabled and self._hist_balls:
+				# draw older spheres with decreasing alpha
+				n = len(self._hist_balls)
+				for i, (p_old, r_old, was_meas) in enumerate(self._hist_balls[:-1]):
+					t = i / max(1, n-1)
+					a = 0.15 + 0.35*(1.0 - t)   # 0.5→0.15 fade
+					col = (0.2,0.9,1.0,a) if was_meas else (0.6,0.8,1.0,a)
+					self._draw_ball_sphere(p_old, r_old, col)
+		
+		p_ball, r_m, is_meas = self._ball_state_world(self.cur_idx)
+		if p_ball is not None:
+			p_ball_local = (p_ball - self.data.table_plane.p0) @ self.data.table_plane.R_w
+			if self.chk_track.isChecked():
+				self._center_camera_on(p_ball_local)
+			else:
+				self._center_camera_on([0,0,0])
+		else: 
+			p_ball_local = None
+			self._center_camera_on([0,0,0])
+		traj3d = self._ekf_traj_world(self.cur_idx, True)
+		if traj3d is not None: traj3d = self._cut_above_plane(traj3d)
+		self._push_hist((p_ball_local, r_m, is_meas), traj3d)
 
 		return P
 
-	def _show_video_frame(self, idx: int):
-		"""Seek to frame idx, render from depth (preferred) or MP4, and display with overlays."""
-		idx = max(0, int(idx))
-		self.cur_idx = min(idx, self.scrub.maximum())
-
-		# Depth-only path
-		if self.data.depth_frames is None: return
-		frame_bgr = self._make_base_image(self.cur_idx)
-		self._render_video_with_overlays(frame_bgr, self.cur_idx)
-		total = int(self.data.depth_frames.shape[0])
-		self._update_time_label(self.cur_idx, total)
+	def _center_camera_on(self, p_world, distance=None):
+		"""Center the GLViewWidget camera on p_world; keep current distance unless provided."""
+		if p_world is None: return
+		try:
+			c = QtGui.QVector3D(float(p_world[0]), float(p_world[1]), float(p_world[2]))
+			self.view3d.opts['center'] = c
+			if distance is not None:
+				self.view3d.opts['distance'] = float(distance)
+			self.view3d.update()
+		except Exception:
+			pass
 
 	# ---------------- 3D & Projected ----------------
 	def render_current(self):
-		if self.data.meta is not None:
+		if self.data.depth_frames is not None:
 			depth_u16 = self.data.depth_frames[self.cur_idx]
 
 			tab = self.tabs.currentIndex()
 			if tab == 0:
 				self._render_video_with_overlays(depth_u16, self.cur_idx)
-			else:
+			elif tab == 1:
 				pts = self._redraw_3d_from_depth(self.cur_idx)
-				
-				if tab == 2:
-					self._redraw_projected_from_depth(self.cur_idx, pts)
+			else:
+				self._redraw_projected_from_depth(self.cur_idx)
 
 	def _plane_R(self) -> np.ndarray:
 		# Build [u n v] from plane
@@ -985,18 +1112,151 @@ class ReviewWizard(QtWidgets.QWidget):
 				pass
 		self._gl_ball_ghosts.clear()
 
-	def _add_ball_sphere(self, center_w, radius_m, color_rgba):
-		# create a shaded sphere and add to the GL view
-		try:
-			import pyqtgraph.opengl as gl
-			md = gl.MeshData.sphere(rows=16, cols=24, radius=1.0)
-			item = gl.GLMeshItem(meshdata=md, smooth=True, color=color_rgba, shader='shaded', glOptions='opaque')
-			item.translate(float(center_w[0]), float(center_w[1]), float(center_w[2]))
-			item.scale(float(radius_m), float(radius_m), float(radius_m))
-			self.gl_view.addItem(item)
-			self._gl_ball_ghosts.append(item)
-		except Exception:
-			pass
+	def _unit_sphere_mesh(self):
+		if not hasattr(self, "_sphere_mesh"):
+			md = pg.opengl.MeshData.sphere(rows=16, cols=24, radius=1.0)
+			self._sphere_mesh = md
+		return self._sphere_mesh
+
+	def _draw_ball_sphere(self, center, radius_m, rgba=(0.5,0.8,1.0,0.5)):
+		"""Lightweight sphere gizmo. We recreate the GLMeshItem each frame; if perf suffers, pool them."""
+		md = self._unit_sphere_mesh()
+		m = gl.GLMeshItem(meshdata=md, smooth=True, shader='shaded', color=rgba, glOptions='translucent')
+		m.translate(float(center[0]), float(center[1]), float(center[2]))
+		m.scale(float(radius_m), float(radius_m), float(radius_m))
+		self.view3d.addItem(m)
+		# Track for cleanup this frame
+		if not hasattr(self, "_frame_meshes"): self._frame_meshes = []
+		self._frame_meshes.append(m)
+	
+	def _ensure_traj_pool(self, k: int):
+		import pyqtgraph.opengl as gl
+		# grow pool
+		while len(self._traj_items) < k:
+			ln = gl.GLLinePlotItem()
+			ln.setGLOptions('translucent')
+			self.view3d.addItem(ln)
+			self._traj_items.append(ln)
+		# shrink (remove extras)
+		while len(self._traj_items) > k:
+			it = self._traj_items.pop()
+			try: self.view3d.removeItem(it)
+			except Exception: pass
+
+	def _set_traj_item(self, item, pts, alpha):
+		"""pts: (M,3) WORLD; alpha: 0..1"""
+		if pts is None or pts.size == 0:
+			item.setData(pos=np.zeros((0,3)))
+			return
+		# cyan-ish with fading alpha
+		item.setData(pos=pts.astype(float), color=(0.2, float(alpha), 1.0, float(alpha)), width=2.0)
+
+	def _push_hist(self, ball_tuple, traj3d):
+		if ball_tuple[0] is not None:
+			self._hist_balls.append(ball_tuple)
+			if len(self._hist_balls) > self.history_len:
+				self._hist_balls = self._hist_balls[-self.history_len:]
+		if traj3d is not None and traj3d.size:
+			self._hist_traj3d.append(traj3d.copy())
+			if len(self._hist_traj3d) > self.history_len:
+				self._hist_traj3d = self._hist_traj3d[-self.history_len:]
+	
+	# --- BALL/TRAJ HELPERS ---
+
+	def _ball_state_world(self, idx: int):
+		"""
+		Returns (p_world[3], r_m, is_measured:bool) or (None, None, False).
+		Uses: meas_xyz (preferred) OR ekf_pred OR first of trajectory_px (3D).
+		"""
+		m = self._meta_at(idx) or {}
+		intr = self.data.intrinsics
+		scale = float(self.data.depth_scale or 0.001)
+
+		p = None
+		is_meas = False
+
+		if "meas_xyz" in m and m["meas_xyz"] is not None:
+			p = np.asarray(m["meas_xyz"], float).reshape(3,)
+			is_meas = True
+		elif "ekf_pred" in m and m["ekf_pred"] is not None:
+			# ekf_pred could be [x,y,z] or dict {"p":[...]}
+			ep = m["ekf_pred"]
+			if isinstance(ep, dict) and "p" in ep: p = np.asarray(ep["p"], float).reshape(3,)
+			else: p = np.asarray(ep, float).reshape(3,)
+		elif "trajectory_px" in m and m["trajectory_px"] is not None:
+			# some sessions store 3D points in 'trajectory_px' (camera/world frame)
+			p = _first_valid_3d(m["trajectory_px"])
+
+		if p is None or not np.all(np.isfinite(p)):
+			return None, None, False
+
+		r_m = m.get("meas_r", 0.5)
+		if r_m is None: r_m = 0.008
+		else: r_m /= 1000
+		return p, float(r_m), bool(is_meas)
+
+	def _ekf_traj_world(self, idx: int, local=False):
+		m = self._meta_at(idx) or {}
+
+		if "trajectory_px" in m and m["trajectory_px"] is not None:
+			try:
+				A = np.asarray(m["trajectory_px"], float).reshape(-1, 3)
+				if local: A = (A - self.data.table_plane.p0[None,:]) @ self.data.table_plane.R_w
+				return A
+			except Exception:
+				pass
+		return None
+
+	def _cut_above_plane(self, P: np.ndarray) -> np.ndarray:
+		pl = self.data.table_plane
+		if pl is None or P is None or P.size == 0:
+			return np.zeros((0,3), float)
+		keep = P[:,1] >= 0.0
+		return P[keep]
+
+
+def _first_valid_3d(arr_like) -> np.ndarray | None:
+	try:
+		A = np.asarray(arr_like, float).reshape(-1, 3)
+		if A.size and np.isfinite(A).all():
+			return A[0]
+	except Exception:
+		pass
+	return None
+
+# --- add near the top of review_wizard.py (helpers) ---
+def _json_clean(obj):
+	"""Make dicts/lists/np scalars safe for json.dump."""
+	if obj is None: return None
+	if isinstance(obj, (float, int, str, bool)): return obj
+	if isinstance(obj, (tuple, list)): return [_json_clean(x) for x in obj]
+	try:
+		import numpy as _np
+		if isinstance(obj, _np.ndarray): return obj.tolist()
+		if isinstance(obj, (_np.floating, _np.integer)): return obj.item()
+	except Exception:
+		pass
+	if isinstance(obj, dict):
+		return {k: _json_clean(v) for k, v in obj.items()}
+	return obj
+
+def _coerce_intrinsics_for_json(intr):
+	if hasattr(intr, "fx"):
+		return {
+			"fx": float(intr.fx),
+			"fy": float(intr.fy),
+			"ppx": float(getattr(intr, "ppx", getattr(intr, "cx", 0.0))),
+			"ppy": float(getattr(intr, "ppy", getattr(intr, "cy", 0.0))),
+		}
+	return None
+
+def _clip_poly_to_image(poly_uv: np.ndarray, W: int, H: int) -> np.ndarray:
+	"""Keep only points that lie in or near the image. Simple bbox filter."""
+	if poly_uv is None or poly_uv.size == 0:
+		return np.empty((0,2), dtype=int)
+	u = poly_uv[:,0]; v = poly_uv[:,1]
+	m = (u >= -5) & (u < W+5) & (v >= -5) & (v < H+5)
+	return poly_uv[m].astype(int, copy=False)
 
 	# def _set_plane_from_overlay(self, overlay: dict):
 	# 	"""overlay: {'p0','u','v','normal'} in world coords."""

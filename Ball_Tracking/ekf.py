@@ -18,7 +18,9 @@
 #   ekf.update_xyz(measured_point, gate_alpha=0.99)   # optional gating
 
 from __future__ import annotations
+import time
 import numpy as np
+from collections import deque
 
 _EPS = 1e-9
 
@@ -207,18 +209,38 @@ class EKF3DDrag:
 
     # -------- Utilities --------
 
-    def simulate_trajectory(self, T: float, step: float | None = None) -> np.ndarray:
-        """Integrate mean dynamics forward for visualization/planning. Returns (N,3) positions."""
+    def simulate_trajectory( self, T, step = None, stop_on_plane = None, return_on_cross =True):
         if step is None:
             step = self.dt
         steps = max(1, int(np.ceil(T / step)))
-        out = np.zeros((steps + 1, 3), dtype=float)
+
+        out = []
         xi = self.x.copy()
-        out[0] = xi[:3]
-        for k in range(1, steps + 1):
+        p = xi[:3].copy()
+
+        n = d = None
+        if stop_on_plane is not None:
+            n, d = stop_on_plane
+            n = np.asarray(n, float).reshape(3)
+            def phi(pp): return float(n @ pp + d)
+
+        out.append(p)
+        if stop_on_plane is not None and phi(p) < 0.0:
+            return np.asarray(out)
+
+        for _ in range(steps):
             xi = _rk4_step(xi, step, self.g, self.beta_drag)
-            out[k] = xi[:3]
-        return out
+            p = xi[:3].copy()
+            if stop_on_plane is not None and phi(p) < 0.0:
+                if not return_on_cross:
+                    # drop the below-plane sample and stop
+                    break
+                # keep this first below-plane point then stop
+                out.append(p)
+                break
+            out.append(p)
+
+        return np.asarray(out)
 
     def predict_intercept_with_plane(
         self, n: np.ndarray, d: float, t_max: float = 2.0, step: float | None = None
@@ -270,111 +292,192 @@ class EKF3DDrag:
         return None, None
     
 
-# ======================= EKF (with drag) ======================
-# _EPS = 1e-9
+from collections import deque
+import time
+import numpy as np
 
-# def _accel_with_drag(v: np.ndarray, g: np.ndarray, beta: float) -> np.ndarray:
-# 	s = np.linalg.norm(v)
-# 	return g - beta * s * v if s > _EPS else g.copy()
+class BallisticLSQ:
+    """
+    Deterministic least-squares ballistic predictor with an EKF-like interface.
+    Exposes: initialize, predict, update_xyz, simulate_trajectory, predict_intercept_with_plane.
+    Not a Kalman filter.
+    """
+    def __init__(self, g=(0.0, 9.81, 0.0), dt=1/90.0, R_xyz=(5e-4, 5e-4, 1e-3), max_points=64, init_pos_var=1e-2, init_vel_var=1e-1):
+        self.g = np.asarray(g, float).reshape(3)
+        self.dt = float(dt)
+        self.R = np.diag(R_xyz).astype(float)
+        self.obs = deque(maxlen=int(max_points))  # stores (t_rel, p_xyz)
+        self._t0 = None
+        # EKF-like state/cov placeholders
+        self.x = np.zeros(6, float)  # [p(3), v(3)]
+        self.P = np.diag([init_pos_var]*3 + [init_vel_var]*3).astype(float)
 
-# def _jacobian_dvdt_dv(v: np.ndarray, beta: float) -> np.ndarray:
-# 	s = np.linalg.norm(v)
-# 	if s < _EPS:
-# 		return np.zeros((3,3))
-# 	I = np.eye(3)
-# 	return -beta * (s * I + np.outer(v, v) / s)
+    # ---------------- utilities ----------------
+    def set_noise(self, R_xyz=None):
+        if R_xyz is not None:
+            self.R = np.diag(R_xyz).astype(float)
 
-# def _f(x: np.ndarray, g: np.ndarray, beta: float) -> np.ndarray:
-# 	v = x[3:]
-# 	a = _accel_with_drag(v, g, beta)
-# 	return np.hstack((v, a))
+    def clear(self):
+        self.obs.clear()
+        self._t0 = None
 
-# def _rk4_step(x: np.ndarray, dt: float, g: np.ndarray, beta: float) -> np.ndarray:
-# 	k1 = _f(x, g, beta)
-# 	k2 = _f(x + 0.5*dt*k1, g, beta)
-# 	k3 = _f(x + 0.5*dt*k2, g, beta)
-# 	k4 = _f(x + dt*k3, g, beta)
-# 	return x + (dt/6.0)*(k1 + 2*k2 + 2*k3 + k4)
+    def add(self, t_abs, p_xyz, t0=None):
+        if self._t0 is None:
+            self._t0 = float(t_abs) if t0 is None else float(t0)
+        t_rel = float(t_abs) - self._t0
+        self.obs.append((t_rel, np.asarray(p_xyz, float).reshape(3)))
 
-# class EKF3DDrag:
-# 	"""x=[px,py,pz,vx,vy,vz]. Process: ṗ=v, v̇=g-β||v||v. Measurement: position (m)."""
-# 	def __init__(self, dt=EKF_DT, g=G_VECTOR, beta_drag=BETA_DRAG, Q_pos=Q_POS, Q_vel=Q_VEL, R_xyz=R_XYZ):
-# 		self.n = 6
-# 		self.dt = float(dt)
-# 		self.g = np.asarray(g, float).reshape(3)
-# 		self.beta_drag = float(beta_drag)
-# 		self.x = np.zeros(self.n, float)
-# 		self.P = np.diag([1e-2]*3 + [1e-1]*3).astype(float)
-# 		self.Q = np.diag([Q_pos]*3 + [Q_vel]*3).astype(float)
-# 		self.R = np.diag(R_xyz).astype(float)
-# 		self.H = np.zeros((3, self.n), float); self.H[0,0]=self.H[1,1]=self.H[2,2]=1.0
-# 		self.I = np.eye(self.n).astype(float)
+    # ---------------- fitting / state ----------------
+    def _fit_axis(self, t, y, g_axis):
+        # y = p - 0.5 g t^2 = p0 + v0 t
+        A = np.column_stack([np.ones_like(t), t])
+        b = y - 0.5 * g_axis * t**2
+        theta, *_ = np.linalg.lstsq(A, b, rcond=None)
+        return float(theta[0]), float(theta[1])
 
-# 	def initialize(self, p_xyz, v_xyz=None):
-# 		p = np.asarray(p_xyz, float).reshape(3)
-# 		v = np.zeros(3, float) if v_xyz is None else np.asarray(v_xyz, float).reshape(3)
-# 		self.x[:3], self.x[3:] = p, v
+    def fit(self):
+        if len(self.obs) < 2:
+            return None
+        t = np.array([ti for (ti, _) in self.obs], float)
+        P = np.stack([pi for (_, pi) in self.obs], axis=0)  # Nx3
+        p0 = np.zeros(3); v0 = np.zeros(3)
+        for k in range(3):
+            p0[k], v0[k] = self._fit_axis(t, P[:, k], self.g[k])
+        return p0, v0
 
-# 	def predict(self):
-# 		dt = self.dt
-# 		x_prev = self.x.copy()
-# 		self.x = _rk4_step(self.x, dt, self.g, self.beta_drag)
-# 		F = np.eye(self.n)
-# 		F[0:3,3:6] = dt*np.eye(3)
-# 		J = _jacobian_dvdt_dv(x_prev[3:], self.beta_drag)
-# 		F[3:6,3:6] += dt*J
-# 		self.P = F @ self.P @ F.T + self.Q
-# 		return self.x.copy(), self.P.copy()
+    def _state_at(self, t_abs):
+        if self._t0 is None or len(self.obs) == 0:
+            return self.x.copy()
+        t_rel = float(t_abs) - self._t0
+        if len(self.obs) == 1:
+            p = self.obs[-1][1].copy()
+            v = np.zeros(3)
+        else:
+            fv = self.fit()
+            if fv is None:
+                p = self.obs[-1][1].copy()
+                v = np.zeros(3)
+            else:
+                p0, v0 = fv
+                p = p0 + v0 * t_rel + 0.5 * self.g * t_rel**2
+                v = v0 + self.g * t_rel
+        x = np.zeros(6)
+        x[:3] = p; x[3:] = v
+        return x
 
-# 	def update_xyz(self, z_xyz, gate_alpha=GATE_ALPHA):
-# 		z = np.asarray(z_xyz, float).reshape(3)
-# 		H, R = self.H, self.R
-# 		y = z - (H @ self.x)
-# 		S = H @ self.P @ H.T + R
-# 		if gate_alpha is not None:
-# 			try:
-# 				S_inv_y = np.linalg.solve(S, y.reshape(3,1))
-# 				d2 = (y.reshape(1,3) @ S_inv_y).item()
-# 			except np.linalg.LinAlgError:
-# 				d2 = float("inf")
-# 			# rough chisq thresholds for 3 dof
-# 			thresh = 11.345 if gate_alpha >= 0.99 else 7.815
-# 			if gate_alpha >= 0.997: thresh = 14.160
-# 			if d2 > thresh:
-# 				return self.x.copy(), self.P.copy(), d2, thresh
-# 		try:
-# 			K = self.P @ H.T @ np.linalg.inv(S)
-# 		except np.linalg.LinAlgError:
-# 			K = self.P @ H.T @ np.linalg.inv(S + 1e-9*np.eye(3))
-# 		self.x = self.x + K @ y
-# 		self.P = (self.I - K @ H) @ self.P
-# 		return self.x.copy(), self.P.copy(), None, None
+    # ---------------- EKF-like API ----------------
+    def initialize(self, p_xyz, v_xyz=None, t_abs=None):
+        if t_abs is None:
+            t_abs = time.time()
+        self.clear()
+        self.add(t_abs, p_xyz)
+        if v_xyz is not None:
+            v = np.asarray(v_xyz, float).reshape(3)
+            self.add(t_abs + self.dt, np.asarray(p_xyz, float).reshape(3) + v * self.dt)
+        self.x = self._state_at(t_abs)
 
-# 	def predict_intercept_with_plane(self, n, d, t_max=2.0, step=None):
-# 		if step is None: step = self.dt
-# 		n = np.asarray(n, float).reshape(3)
-# 		def phi(p): return float(n @ p + d)
-# 		t = 0.0; xi = self.x.copy()
-# 		p_prev = xi[:3].copy(); phi_prev = phi(p_prev)
-# 		while t < t_max:
-# 			x_next = _rk4_step(xi, step, self.g, self.beta_drag)
-# 			t_next = t + step
-# 			p_next = x_next[:3]; phi_next = phi(p_next)
-# 			if abs(phi_prev) < _EPS: return t, p_prev
-# 			if phi_prev * phi_next < 0.0:
-# 				a_t, a_x = t, xi.copy()
-# 				b_t, b_x = t_next, x_next.copy()
-# 				for _ in range(24):
-# 					m_t = 0.5*(a_t+b_t)
-# 					m_x = _rk4_step(a_x, (m_t-a_t), self.g, self.beta_drag)
-# 					if phi_prev * phi(m_x[:3]) <= 0.0:
-# 						b_t, b_x = m_t, m_x
-# 					else:
-# 						a_t, a_x = m_t, m_x
-# 				t_hit = 0.5*(a_t+b_t)
-# 				p_hit = _rk4_step(self.x.copy(), t_hit, self.g, self.beta_drag)[:3]
-# 				return t_hit, p_hit
-# 			t, xi = t_next, x_next
-# 			p_prev, phi_prev = p_next, phi_next
-# 		return None, None
-# ===============================================================
+    def predict(self):
+        now = time.time() if self._t0 is None else (self._t0 + (self.obs[-1][0] if self.obs else 0.0))
+        self.x = self._state_at(now)
+        return self.x.copy(), self.P.copy()
+
+    def update_xyz(self, z_xyz, gate_alpha=None, t_abs=None):
+        if t_abs is None:
+            t_abs = time.time()
+        z = np.asarray(z_xyz, float).reshape(3)
+        x_pred = self._state_at(t_abs)
+        y = z - x_pred[:3]
+        try:
+            d2 = float(y.reshape(1,3) @ np.linalg.inv(self.R) @ y.reshape(3,1))
+        except np.linalg.LinAlgError:
+            d2 = float(y @ (np.linalg.pinv(self.R) @ y))
+        thresh = None
+        if gate_alpha is not None:
+            if gate_alpha >= 0.997:  thresh = 14.160
+            elif gate_alpha >= 0.99: thresh = 11.345
+            else:                    thresh = 7.815
+            if d2 > thresh:
+                return self.x.copy(), self.P.copy(), d2, thresh
+        self.add(t_abs, z)
+        self.x = self._state_at(t_abs)
+        return self.x.copy(), self.P.copy(), d2, thresh
+
+    def simulate_trajectory(self, T, step=None, stop_on_plane=None, return_on_cross=True, t_start_abs=None):
+        if step is None:
+            step = self.dt
+        if self._t0 is None or len(self.obs) == 0:
+            return np.zeros((1,3))
+        if t_start_abs is None:
+            t_start_abs = self._t0 + self.obs[-1][0]
+
+        fv = self.fit()
+        if fv is None:
+            return np.asarray([self.obs[-1][1].copy()])
+        p0, v0 = fv
+
+        n = d = None
+        if stop_on_plane is not None:
+            n, d = stop_on_plane
+            n = np.asarray(n, float).reshape(3)
+            def phi(pp): return float(n @ pp + d)
+
+        out = []
+        t_rel0 = float(t_start_abs) - self._t0
+        p = p0 + v0 * t_rel0 + 0.5 * self.g * t_rel0**2
+        out.append(p.copy())
+        if stop_on_plane is not None and phi(p) < 0.0:
+            return np.asarray(out)
+
+        steps = max(1, int(np.ceil(T / step)))
+        for k in range(1, steps + 1):
+            t_rel = t_rel0 + k*step
+            p = p0 + v0 * t_rel + 0.5 * self.g * t_rel**2
+            if stop_on_plane is not None and phi(p) < 0.0:
+                if not return_on_cross:
+                    break
+                out.append(p.copy())
+                break
+            out.append(p.copy())
+
+        return np.asarray(out)
+
+    def predict_intercept_with_plane(self, n, d, t_max=2.0, step=None):
+        if step is None:
+            step = self.dt
+        if self._t0 is None or len(self.obs) == 0:
+            return None, None
+
+        fv = self.fit()
+        if fv is None:
+            return None, None
+        p0, v0 = fv
+
+        n = np.asarray(n, float).reshape(3)
+        def pos_at(dt): return p0 + v0*dt + 0.5*self.g*dt*dt
+        def phi(pp): return float(n @ pp + d)
+
+        t = 0.0
+        p_prev = pos_at(0.0)
+        phi_prev = phi(p_prev)
+
+        while t < t_max:
+            t_next = t + step
+            p_next = pos_at(t_next)
+            phi_next = phi(p_next)
+            if abs(phi_prev) < 1e-9:
+                return t, p_prev
+            if phi_prev * phi_next < 0.0:
+                a_t, a_p = t, p_prev
+                b_t, b_p = t_next, p_next
+                for _ in range(24):
+                    m_t = 0.5*(a_t + b_t)
+                    m_p = pos_at(m_t)
+                    if phi_prev * phi(m_p) <= 0.0:
+                        b_t, b_p = m_t, m_p
+                    else:
+                        a_t, a_p = m_t, m_p
+                m_t = 0.5*(a_t + b_t)
+                return m_t, pos_at(m_t)
+            t, p_prev, phi_prev = t_next, p_next, phi_next
+
+        return None, None

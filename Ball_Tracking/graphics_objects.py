@@ -90,6 +90,59 @@ class CollapsibleCard(QtWidgets.QWidget):
 	def content_layout(self) -> QtWidgets.QVBoxLayout:
 		return self._content_layout
 	
+class TimelineBar(QtWidgets.QWidget):
+	def __init__(self, parent=None):
+		super().__init__(parent)
+		self.setMinimumHeight(8)
+		self._flags = []   # list of (has_pred, has_det)
+		self._idx = 0
+		# Colours (tweak if you have theme vars)
+		self.COL_IDLE = QtGui.QColor(80, 80, 85)      # “current colour when nothing”
+		self.COL_PRED = QtGui.QColor(30, 70, 150)     # dark blue
+		self.COL_DET  = QtGui.QColor(100, 180, 255)   # light blue
+		self.COL_CURSOR = QtGui.QColor(255, 255, 255)
+
+	def set_flags(self, flags):
+		"""flags: list of (has_pred:bool, has_det:bool) per frame"""
+		self._flags = list(flags or [])
+		self.update()
+
+	def set_index(self, idx: int):
+		self._idx = max(0, min(int(idx), max(0, len(self._flags)-1)))
+		self.update()
+
+	def paintEvent(self, ev):
+		p = QtGui.QPainter(self)
+		w = max(1, self.width()); h = self.height()
+		N = max(1, len(self._flags))
+		# column width; guarantee at least 1px coverage for first/last
+		xf = w / float(N)
+
+		# draw per-frame columns
+		for i, (has_pred, has_det) in enumerate(self._flags):
+			x0 = int(i * xf)
+			x1 = int((i+1) * xf)
+			if x1 <= x0: x1 = x0 + 1
+			rect = QtCore.QRect(x0, 0, x1 - x0, h)
+
+			# base (idle)
+			p.fillRect(rect, self.COL_IDLE)
+
+			# dark blue for EKF prediction
+			if has_pred:
+				p.fillRect(rect, self.COL_PRED)
+
+			# light blue overlay for actual detection
+			if has_det:
+				p.fillRect(rect, self.COL_DET)
+
+		# cursor at current index
+		if self._flags:
+			x = int(self._idx * xf)
+			p.setPen(QtGui.QPen(self.COL_CURSOR, 1))
+			p.drawLine(x, 0, x, h)
+		p.end()
+
 class RangeSlider(QtWidgets.QSlider):
 	lowerValueChanged = QtCore.pyqtSignal(int)
 	upperValueChanged = QtCore.pyqtSignal(int)

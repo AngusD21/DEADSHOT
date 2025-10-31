@@ -11,7 +11,7 @@ import cv2
 from PyQt5 import QtCore, QtGui, QtWidgets
 import pyrealsense2 as rs
 
-from Ball_Tracking.ekf import EKF3DDrag
+from Ball_Tracking.ekf import BallisticLSQ, EKF3DDrag
 from Ball_Tracking.review_wizard import ReviewWizard, ReviewCapture
 from Ball_Tracking.plane_wizard import PlaneSetupWizard, TablePlane
 from Ball_Tracking.graphics_objects import AspectImageView, BackgroundLogo, CollapsibleCard, RangeSlider, _apply_overlays, _apply_rotation, _as_np, _compute_cloud, _hstack_same_height, _map_px_for_display, _valid_frame, apply_dark_theme, make_card, bgr_np_to_qimage, _roi_colouring, qimage_to_bgr_np
@@ -34,10 +34,14 @@ SEARCH_RADIUS_PX = 30
 
 # EKF tuning
 EKF_DT = 1/90.0
-Q_POS = 1e-5
-Q_VEL = 1e-3
-R_XYZ = (5e-4, 5e-4, 1.8e-3)
-GATE_ALPHA = 0.99
+Q_POS       = 1e-4
+Q_VEL       = 3e-2
+R_XYZ       = (3e-4, 3e-4, 1.0e-3) 
+GATE_ALPHA  = None 
+# Q_POS = 1e-5
+# Q_VEL = 1e-3
+# R_XYZ = (5e-4, 5e-4, 1.8e-3)
+# GATE_ALPHA = 0.99
 
 # IPC rate limit
 IPC_MIN_PERIOD_S = 1.0 / 30.0
@@ -136,14 +140,17 @@ class CameraWorker(QtCore.QThread):
 
 		# EKF & detection state
 		self.detector_mode = "depth_roi"
-		self.detected = False
+		self.predictor_mode = getattr(self, "predictor_mode", "lsq")
+		self.tracker = None   
 		self.validated_detection = False
+		self.R_XYZ = (0.006**2, 0.006**2, 0.012**2)
 		self.ekf = None
+		self.ekf_initialized = False
+		self.ball_centers_px = []
+		self.trajectory_points = [] 
 		self.ball_depth_mm = 0.0
 		self.calib_radius_px = None
 		self.calib_depth_mm = None
-		self.ball_centers_px = []
-		self.undetected_count = 0
 
 		self.det_state = "IDLE"      	# "IDLE" | "PENDING" | "TRACKING"
 		self.hit_streak = 0          	# consecutive confirmed hits
@@ -153,14 +160,14 @@ class CameraWorker(QtCore.QThread):
 		self.pos_hist = deque(maxlen=16)  # keep a short trail for velocity/validation
 		self.VALIDATION_MIN_HITS = 3      # require 3 consecutive hits to validate
 		self.PENDING_TIMEOUT_S = 1.0      # if not validated within 1.0 s, reset
-		self.LOSE_AFTER_MISSES = 8        # misses to drop TRACKING
+		self.LOSE_AFTER_MISSES = 30        # misses to drop TRACKING
 		self.PENDING_MISS_LIMIT = 2       # misses to drop PENDING
 
 		# Review
 		self.review = None
 		
 		# --- Review pre/post buffers (±1s) ---
-		self._prebuf = deque(maxlen=int(round(1.0 / EKF_DT))) 
+		self._prebuf = deque(maxlen=int(round(0.5 / EKF_DT))) 
 		self._postroll_until = 0.0
 
 		self.SEARCH_CARD = cv2.imread(SEARCH_IM)
@@ -316,16 +323,19 @@ class CameraWorker(QtCore.QThread):
 			if self.view_mode != "RGB":
 				# Meta per-frame (for review)
 				meta = {
-                    "ts": time.time(),
-                    "pred_px": None,
-                    "meas_px": None,
+					"ts": time.time(),
+					"pred_px": None,
+					"meas_px": None,
 					"meas_r": None,
-					"xyz": None,
-                    "state": self.ekf.x.tolist() if self.ekf is not None else None,
-                    "intercept_t": None,
-                    "intercept_xyz": None,
-                    "dt": EKF_DT
-                }
+					"meas_xyz": None,
+					"state": self.ekf.x.tolist() if self.ekf is not None else None,
+					"intercept_t": None,
+					"intercept_xyz": None,
+					"dt": EKF_DT,
+					"ekf_pred": None,
+					"ekf_state": None,
+					"trajectory_px": None
+				}
 
 				# Point cloud
 				if self.pc is not None and self.enable_pointcloud:
@@ -354,7 +364,7 @@ class CameraWorker(QtCore.QThread):
 						# ---- STATE: IDLE ----
 						if self.det_state == "IDLE":
 							# try to seed
-							seed, xyz = self._dt_detect_circle_in_depth(depth_u16)
+							seed, xyz_p = self._dt_detect_circle_in_depth(depth_u16)
 							if seed is not None:
 								(cx, cy), r_px, depth_mm = seed
 								self.calib_radius_px = int(r_px)
@@ -362,7 +372,9 @@ class CameraWorker(QtCore.QThread):
 								self.calib_depth_mm  = float(depth_mm)
 								self.pos_hist.clear()
 								self.v_hist.clear()
+								self.trajectory_points = []
 								self.pos_hist.append((cx, cy))
+								self.v_hist.append(depth_mm / 1000.0)
 
 								# Enter PENDING (do NOT start recording yet)
 								self.det_state = "PENDING"
@@ -373,10 +385,10 @@ class CameraWorker(QtCore.QThread):
 								# Visual cue only (no review.start here)
 								meta["meas_px"] = (cx, cy)
 								meta["meas_r"] = r_px
-								meta["xyz"] = xyz
+								meta["meas_xyz"] = xyz_p
 								meta["detected_cue"] = False  # keep screen normal until validated
 
-						# ---- STATE: PENDING (build confidence) ----
+						# ---- STATE: PENDING (build confidence + initialize EKF) ----
 						elif self.det_state == "PENDING":
 							# pixel-velocity prediction from last 2 positions
 							if len(self.pos_hist) >= 2:
@@ -386,230 +398,227 @@ class CameraWorker(QtCore.QThread):
 								pred = self.pos_hist[-1] if self.pos_hist else (depth_u16.shape[1]//2, depth_u16.shape[0]//2)
 
 							# generous search/tolerance while pending
-							cxy, depth_mm, exp_r, xyz = self._dt_depth_focus(
+							cxy, depth_mm, exp_r, xyz_p = self._dt_depth_focus(
 								depth_u16, self.ball_depth_mm, self.calib_radius_px or 20, pred,
-								search_radius_px=80, depth_tol_mm=30
+								search_radius_px=100, depth_tol_mm=50
 							)
-							if exp_r is not None: self.calib_radius_px = exp_r
+							if exp_r is not None: 
+								self.calib_radius_px = exp_r
 
 							if cxy is not None and depth_mm is not None:
 								cx, cy = cxy
 								self.ball_depth_mm = float(depth_mm)
 								self.pos_hist.append((cx, cy))
+								self.v_hist.append(depth_mm / 1000.0)  # store depth in meters
 								self.hit_streak += 1
 								self.miss_streak = 0
 								meta["meas_px"] = (cx, cy)
-								meta["pred_px"] = (int(pred[0]), int(pred[1]))
-								meta["meas_r"] = exp_r
-								meta["xyz"] = xyz
+								meta["pred_px"] = pred
+								meta["self.calib_radius_px"] = exp_r
+								meta["meas_xyz"] = xyz_p
 
 								if show_bgr is not None and self.view_mode != "Fast":
 									dx, dy = _map_px_for_display(self.rot_k, cx, cy, base_w, base_h)
-									cv2.circle(show_bgr, (int(dx), int(dy)), int(r_px), (255,0,0), 2)
+									cv2.circle(show_bgr, (int(dx), int(dy)), int(exp_r or 20), (255,0,0), 2)
 
-								# Validate when streak is long enough
-								if self.hit_streak >= self.VALIDATION_MIN_HITS:
-									self.det_state = "TRACKING"
-									self.validated_detection = True
-
-									# Start review now; flush prebuffer
-									if self.enable_record and self.review and (not self.review.active):
-										self.review.start()
-										try:
-											for (db_u16, db_meta) in list(self._prebuf):
-												self.review.tick(db_u16, db_meta)
-										except Exception:
-											pass
-
-									self.event.emit("BALL DETECTED!")  # one-time
+								# Try to initialize EKF after 3 hits
+								if self.hit_streak >= 3 and not self.ekf_initialized:
+									try:
+										now = time.time()
+										if self.predictor_mode == "lsq": 
+											self.tracker = BallisticLSQ( 
+												g=getattr(self.plane.n, "g_vec", (0.0, 9.81, 0.0)), 
+												dt=getattr(self, "dt_cam", 1/90.0),
+												R_xyz=self.R_XYZ
+											)
+											self.tracker.initialize(np.asarray(xyz_p, float), None, t_abs=now)
+										else:
+											self.tracker = EKF3DDrag(
+												dt=getattr(self, "dt_cam", 1/90.0),
+												g=getattr(self.plane.n, "g_vec", (0.0, 9.81, 0.0)),
+												R_xyz=R_XYZ,
+												Q_pos=Q_POS,
+												Q_vel=Q_VEL,
+												beta_drag=getattr(self, "BETA", 0.0),
+											)
+											self.tracker.initialize(np.asarray(xyz_p, float))
+										self.ekf_initialized = True 
+										self.det_state = "TRACKING"
+										self.validated_detection = True
+										# Start review now; flush prebuffer
+										if self.enable_record and self.review and (not self.review.active):
+											self.review.start()
+										self.event.emit(f"BALL DETECTED! {self.predictor_mode.upper()} ACTIVE")
+									except Exception as e:
+										self.event.emit(f"Init tracker failed: {e}")
 							else:
 								self.miss_streak += 1
 
-							# Time out PENDING if we haven’t validated in time or too many misses
+							# Time out PENDING if we haven't validated in time or too many misses
 							if (time.time() - self.detect_started_t) > self.PENDING_TIMEOUT_S or self.miss_streak >= self.PENDING_MISS_LIMIT:
 								self.det_state = "IDLE"
 								self.validated_detection = False
+								self.ekf_initialized = False
+								self.ekf = None
 								self.hit_streak = 0
 								self.miss_streak = 0
 								self.pos_hist.clear()
 								self.v_hist.clear()
+								self.trajectory_points = []
 
-						# ---- STATE: TRACKING (validated) ----
+						# ---- STATE: TRACKING (validated, EKF active) ----
 						elif self.det_state == "TRACKING":
-							# normal (tighter) search
-							if len(self.pos_hist) >= 2:
-								(x1, y1), (x2, y2) = self.pos_hist[-2], self.pos_hist[-1]
-								pred = (x2 + (x2 - x1), y2 + (y2 - y1))
+							# EKF predict step
+							if self.tracker is not None and self.ekf_initialized:
+								try:
+									self.tracker.predict()     
+									p_pred = self.tracker.x[:3]
+								except Exception as e:
+									print(e)
+									p_pred = None
+								
+								# Project to pixel space
+								try:
+									pred_px = rs.rs2_project_point_to_pixel(self.intrinsics, p_pred.tolist())
+									pred_px = (int(np.clip(pred_px[0], 0, base_w-1)), 
+											int(np.clip(pred_px[1], 0, base_h-1)))
+								except Exception:
+									# Fallback to simple pixel velocity
+									if len(self.pos_hist) >= 2:
+										(x1, y1), (x2, y2) = self.pos_hist[-2], self.pos_hist[-1]
+										pred_px = (x2 + (x2 - x1), y2 + (y2 - y1))
+									else:
+										pred_px = self.pos_hist[-1] if self.pos_hist else (base_w//2, base_h//2)
+								
+								meta["pred_px"] = pred_px
+								meta["ekf_pred"] = p_pred
+								meta["ekf_state"] = self.tracker.x.tolist() if p_pred is not None else None
+								meta["meas_r"] = self.calib_radius_px
+								
+								# Compute and store trajectory
+								stop_on_plane = None      
+								if self.plane is not None:
+									stop_on_plane = (np.asarray(self.plane.n, float).reshape(3),
+													float(self.plane.d))
+								self.trajectory_points = self.tracker.simulate_trajectory(T=2.0, step=0.05, stop_on_plane=stop_on_plane, return_on_cross=True)
+								meta["trajectory_px"] = self.trajectory_points.copy()
+								
+								# Predict intercept with plane
+								if self.plane is not None:
+									n_use = np.asarray(self.plane.n, float).reshape(3)
+									d_use = float(self.plane.d)
+									t_hit, p_hit = self.tracker.predict_intercept_with_plane(n_use, d_use, t_max=2.0)
+									
+									if t_hit is not None and p_hit is not None:
+										meta["intercept_t"] = float(t_hit)
+										meta["intercept_xyz"] = [float(p_hit[0]), float(p_hit[1]), float(p_hit[2])]
+										
+										# Publish to IPC/Arduino
+										now = time.time()
+										if (authority == "LIVE") and self.itc_pub and (now - self.last_pub_ts) >= IPC_MIN_PERIOD_S:
+											try:
+												self.itc_pub.publish(
+													x_mm=float(p_hit[0])*1000.0,
+													y_mm=float(p_hit[1])*1000.0,
+													t_hit_s=float(t_hit),
+													source="tracker"
+												)
+												self.last_pub_ts = now
+											except Exception as e:
+												self.event.emit(f"[IPC] publish failed: {e}")
+										
+										if (authority == "LIVE") and self.send_to_arduino:
+											self.serial_sender.send(p_hit[0], p_hit[1], t_hit)
 							else:
-								pred = self.pos_hist[-1]
-
-							# ramp tolerances: tighter after a few frames
+								# No EKF yet, use simple prediction
+								if len(self.pos_hist) >= 2:
+									(x1, y1), (x2, y2) = self.pos_hist[-2], self.pos_hist[-1]
+									pred_px = (x2 + (x2 - x1), y2 + (y2 - y1))
+								else:
+									pred_px = self.pos_hist[-1]
+								meta["pred_px"] = (int(pred_px[0]), int(pred_px[1]))
+							
+							# Ramp tolerances: tighter after a few frames
 							age = len(self.pos_hist)
 							if age < 6:
-								srch, tol = 60, 25
+								srch, tol = 80, 40
 							else:
-								srch, tol = 40, 15
-
-							cxy, depth_mm, exp_r, xyz = self._dt_depth_focus(
-								depth_u16, self.ball_depth_mm, self.calib_radius_px or 20, pred,
+								srch, tol = 60, 30
+							
+							cxy, depth_mm, exp_r, xyz_p = self._dt_depth_focus(
+								depth_u16, self.ball_depth_mm, self.calib_radius_px or 20, pred_px,
 								search_radius_px=srch, depth_tol_mm=tol
 							)
-							if exp_r is not None: self.calib_radius_px = exp_r
-
+							if exp_r is not None: 
+								self.calib_radius_px = exp_r
+							
 							if cxy is not None and depth_mm is not None:
 								cx, cy = cxy
+								depth_m = depth_mm / 1000.0
+								
+								# Update tracker with measurement                     
+								if self.tracker is not None and self.ekf_initialized: 
+									try:
+										meas_p3d = np.asarray(xyz_p, float)
+										xPdt = dict(gate_alpha=GATE_ALPHA)
+										# Give timestamps to LSQ to keep fits well-conditioned
+										x, P, d2, gate = self.tracker.update_xyz(           
+											meas_p3d, t_abs=time.time(), **xPdt             
+										)
+									except Exception as e:
+										self.event.emit(f"EKF update failed: {e}")
+								
 								self.ball_depth_mm = float(depth_mm)
 								self.pos_hist.append((cx, cy))
+								self.v_hist.append(depth_m)
 								self.miss_streak = 0
 								meta["meas_px"] = (cx, cy)
-								meta["pred_px"] = (int(pred[0]), int(pred[1]))
 								meta["meas_r"] = exp_r
-								meta["xyz"] = xyz
+								meta["meas_xyz"] = xyz_p
 								
+								# Draw detection and trajectory
 								if show_bgr is not None and self.view_mode != "Fast":
 									dx, dy = _map_px_for_display(self.rot_k, cx, cy, base_w, base_h)
-									cv2.circle(show_bgr, (int(dx), int(dy)), int(r_px), (0,255,0), 2)
-
+									cv2.circle(show_bgr, (int(dx), int(dy)), int(exp_r or 20), (0,255,0), 2)
+									
+									# Draw EKF prediction circle
+									if meta.get("pred_px"):
+										px, py = meta["pred_px"]
+										dpx, dpy = _map_px_for_display(self.rot_k, px, py, base_w, base_h)
+										cv2.circle(show_bgr, (int(dpx), int(dpy)), 5, (255, 255, 255), 1, cv2.LINE_AA)
+									
 							else:
 								self.miss_streak += 1
+								
+								# Even without detection, still draw predicted trajectory
+								if show_bgr is not None and self.view_mode != "Fast" and len(self.trajectory_points) > 1:
+									for i in range(len(self.trajectory_points) - 1):
+										p1 = self.trajectory_points[i]
+										p2 = self.trajectory_points[i + 1]
+										dp1x, dp1y = _map_px_for_display(self.rot_k, p1[0], p1[1], base_w, base_h)
+										dp2x, dp2y = _map_px_for_display(self.rot_k, p2[0], p2[1], base_w, base_h)
+										h_img, w_img = show_bgr.shape[:2]
+										if (0 <= dp1x < w_img and 0 <= dp1y < h_img and 
+											0 <= dp2x < w_img and 0 <= dp2y < h_img):
+											cv2.line(show_bgr, (int(dp1x), int(dp1y)), (int(dp2x), int(dp2y)), 
+													(255, 128, 0), 1, cv2.LINE_AA)  # Orange when no detection
+								
 								if self.miss_streak >= self.LOSE_AFTER_MISSES:
 									# start post-roll then drop back to IDLE
 									if self.enable_record and self.review and self.review.active:
-										self._postroll_until = time.time() + 1.0
+										self._postroll_until = time.time() + 1
 									self.det_state = "IDLE"
 									self.validated_detection = False
+									self.ekf_initialized = False
+									self.tracker = None
 									self.hit_streak = 0
 									self.miss_streak = 0
 									self.pos_hist.clear()
 									self.v_hist.clear()
-									self.target_depth = None
-					# else:
-					# 	# ===== Tracking =====
-					# 	if not self.detected:
-					# 		# seed by chosen detector
-					# 		cxy = r_px = depth_m = p3d = None
-					# 		if self.detector_mode == "depth_roi":
-					# 			cxy, r_px, depth_m = self._detect_depth_roi_only(depth_u16)
-					# 			if cxy is not None:
-					# 				p3d = np.asarray(rs.rs2_deproject_pixel_to_point(self.intrinsics, [float(cxy[0]), float(cxy[1])], float(depth_m)), float)
-					# 		elif self.detector_mode == "roi_3d_cluster":
-					# 			cxy, r_px, depth_mm_hint, p3d = self._detect_roi_3d_cluster(depth_u16)
-					# 			depth_m = (depth_mm_hint/1000.0) if depth_mm_hint else None
-					# 		else:  # "hybrid_2d3d"
-					# 			cxy, r_px, depth_m, p3d = self._detect_hybrid_2d3d(depth_u16)
+									self.trajectory_points = []
+									self.event.emit("Ball lost - EKF reset")
 
-					# 		if cxy is not None and p3d is not None and depth_m is not None:
-					# 			cx, cy = cxy
-					# 			self.ball_depth_mm = depth_m * 1000.0
-					# 			self.calib_radius_px = r_px or self.calib_radius_px or 20
-					# 			self.calib_depth_mm = self.ball_depth_mm
-
-					# 			# EKF with correct gravity vector: g = -9.81 * n̂
-					# 			if self.plane.n is not None: n_up = np.asarray(self.plane.n, float).reshape(3)
-					# 			else: n_up = np.asarray([0,1,0], float).reshape(3)
-					# 			g_vec = -9.81 * n_up
-					# 			self.ekf = EKF3DDrag(dt=EKF_DT, g=g_vec, beta_drag=BETA_DRAG, Q_pos=Q_POS, Q_vel=Q_VEL, R_xyz=R_XYZ)
-					# 			self.ekf.initialize(p3d, v_xyz=None)
-
-					# 			self.ball_centers_px = [tuple(cxy)]
-					# 			self.detected = True
-					# 			self.undetected_count = 0
-
-					# 			if self.enable_record:
-					# 				self.review.start()
-					# 				# Pre-roll: dump last 1s from prebuffer
-					# 				try:
-					# 					for (db_u16, db_meta) in list(self._prebuf):
-					# 						self.review.tick(db_u16, db_meta)
-					# 				except Exception:
-					# 					pass
-
-					# 			meta["meas_px"] = tuple(cxy)
-					# 			meta["state"] = self.ekf.x.tolist()
-					# 			# self.event.emit(f"Ball detected at {tuple(cxy)} via {self.detector_mode}")
-
-					# 			if show_bgr is not None and self.view_mode != "Fast":
-					# 				dx, dy = _map_px_for_display(self.rot_k, cx, cy, base_w, base_h)
-					# 				cv2.circle(show_bgr, (int(dx), int(dy)), int(r_px or 20), (0,255,0), 2)
-					# 		else:
-					# 			# not detected this frame; nothing else
-					# 			pass
-
-					# 	else:
-					# 		# Predict
-					# 		self.ekf.predict()
-					# 		p_pred = self.ekf.x[:3].tolist()
-					# 		try:
-					# 			pred_px = rs.rs2_project_point_to_pixel(self.intrinsics, p_pred)
-					# 		except Exception:
-					# 			pred_px = self.ball_centers_px[-1] if self.ball_centers_px else (base_w//2, base_h//2)
-					# 		pred_px = (int(np.clip(pred_px[0],0,base_w-1)), int(np.clip(pred_px[1],0,base_h-1)))
-					# 		meta["pred_px"] = pred_px
-					# 		meta["state"] = self.ekf.x.tolist()
-
-					# 		exp_r_px = int(self.calib_radius_px or 20)
-					# 		centre_info, depth_mm_found = self._focus_detect(
-					# 			depth_u16, self.ball_depth_mm or self.calib_depth_mm or 1000.0,
-					# 			exp_r_px, pred_px
-					# 		)
-
-					# 		if centre_info is not None and depth_mm_found is not None:
-					# 			cx, cy = centre_info
-					# 			depth_m = depth_mm_found / 1000.0
-					# 			meas_p3d = rs.rs2_deproject_pixel_to_point(self.intrinsics, [float(cx), float(cy)], float(depth_m))
-					# 			meas_p3d = np.asarray(meas_p3d, float)
-					# 			self.ekf.update_xyz(meas_p3d, gate_alpha=GATE_ALPHA)
-
-					# 			self.ball_depth_mm = depth_mm_found
-					# 			self.ball_centers_px.append((cx, cy)); self.ball_centers_px = self.ball_centers_px[-2:]
-					# 			self.undetected_count = 0
-
-					# 			# Intercept + comms
-					# 			n_use = np.asarray(self.plane.n, float).reshape(3) if self.plane.n is not None else np.asarray((0,-1,0), float)
-					# 			d_use = float(self.plane.d) if self.plane.d is not None else float(1)
-					# 			t_hit, p_hit = self.ekf.predict_intercept_with_plane(n_use, d_use, t_max=2.0)
-
-					# 			if t_hit is not None and p_hit is not None:
-					# 				now = time.time()
-					# 				if (authority == "LIVE") and self.itc_pub and (now - self.last_pub_ts) >= IPC_MIN_PERIOD_S:
-					# 					try:
-					# 						self.itc_pub.publish(x_mm=float(p_hit[0])*1000.0,
-					# 											y_mm=float(p_hit[1])*1000.0,
-					# 											t_hit_s=float(t_hit),
-					# 											source="tracker")
-					# 						self.last_pub_ts = now
-					# 					except Exception as e:
-					# 						self.event.emit(f"[IPC] publish failed: {e}")
-
-					# 				if (authority == "LIVE") and self.send_to_arduino:
-					# 					self.serial_sender.send(p_hit[0], p_hit[1], t_hit)
-
-					# 				meta["intercept_t"] = float(t_hit)
-					# 				meta["intercept_xyz"] = [float(p_hit[0]), float(p_hit[1]), float(p_hit[2])]
-
-					# 			meta["meas_px"] = (cx, cy)
-
-					# 			if show_bgr is not None and self.view_mode != "Fast":
-					# 				mx, my = meta["meas_px"]
-					# 				dx, dy = _map_px_for_display(self.rot_k, mx, my, base_w, base_h)
-					# 				cv2.circle(show_bgr, (int(dx), int(dy)), int(exp_r_px), (0,255,0), 2)
-					# 				px, py = pred_px
-					# 				dx, dy = _map_px_for_display(self.rot_k, px, py, base_w, base_h)
-					# 				cv2.circle(show_bgr, (int(dx), int(dy)), SEARCH_RADIUS_PX, (255,255,255), 1, lineType=cv2.LINE_AA)
-
-					# 		else:
-					# 			self.undetected_count += 1
-					# 			if self.undetected_count > 10:
-					# 				# begin post-roll if we were recording
-					# 				if self.enable_record and self.review and self.review.active:
-					# 					self._postroll_until = time.time() + 1.0  # 1s tail
-					# 				self.detected = False
-					# 				self.validated_detection = False
-					# 				self.ekf = None
-					# 				self.ball_centers_px.clear()
-					# 				self.undetected_count = 0
-					# 				self.event.emit("Ball lost.")
-
+					# Continue with prebuffer and review logic...
 					self._prebuf.append((depth_u16.copy(), meta.copy()))
 
 					# Review tick
@@ -981,22 +990,82 @@ class CameraWorker(QtCore.QThread):
 		cv2.fillPoly(mask, [poly], 255)
 		return mask
 	
-	def _intrinsics_dict(self):
-		intr = self.intrinsics
-		if not intr:
-			return None
-		return {
-			"fx": float(intr.fx), "fy": float(intr.fy),
-			"ppx": float(getattr(intr, "ppx", intr.ppx)),
-			"ppy": float(getattr(intr, "ppy", intr.ppy)),
-			"width": int(intr.width), "height": int(intr.height)
-		}
-
 	def get_point_cloud_snapshot(self):
 		with self._cloud_lock:
 			if self._last_cloud is None:
 				return None
 			return self._last_cloud.copy()
+		
+	def _initialize_ekf_from_detections(self):
+		"""Initialize EKF when we have 2+ position measurements."""
+		if len(self.pos_hist) < 2:
+			return False
+		
+		# Get last two positions in pixels
+		(x1, y1), (x2, y2) = self.pos_hist[-2], self.pos_hist[-1]
+		
+		# Get corresponding depth measurements
+		if len(self.v_hist) < 2:
+			# Estimate depth from ball_depth_mm
+			d1 = d2 = self.ball_depth_mm / 1000.0  # convert to meters
+		else:
+			d1, d2 = self.v_hist[-2], self.v_hist[-1]
+		
+		# Deproject to 3D camera frame
+		try:
+			p1_3d = np.asarray(
+				rs.rs2_deproject_pixel_to_point(self.intrinsics, [float(x1), float(y1)], float(d1)),
+				dtype=float
+			)
+			p2_3d = np.asarray(
+				rs.rs2_deproject_pixel_to_point(self.intrinsics, [float(x2), float(y2)], float(d2)),
+				dtype=float
+			)
+		except Exception as e:
+			self.event.emit(f"Failed to deproject: {e}")
+			return False
+		
+		# Estimate initial velocity from consecutive measurements
+		v_init = (p2_3d - p1_3d) / EKF_DT
+		
+		# Get gravity vector (use plane normal if available, else default)
+		if self.plane is not None and self.plane.n is not None:
+			n_up = np.asarray(self.plane.n, float).reshape(3)
+		else:
+			n_up = np.asarray([0, 1, 0], float)
+		g_vec = -9.81 * n_up
+		
+		# Initialize EKF
+		self.ekf = EKF3DDrag( dt=EKF_DT, g=g_vec, beta_drag=BETA_DRAG, Q_pos=Q_POS, Q_vel=Q_VEL, R_xyz=R_XYZ)
+		self.ekf.initialize(p2_3d, v_xyz=v_init)
+		self.ekf_initialized = True
+		
+		self.event.emit(f"EKF initialized at {p2_3d.round(3)} with v={v_init.round(3)}")
+		return True
+
+	# Method to compute trajectory for visualization
+	def _compute_trajectory(self, t_max=2.0, dt=0.05):
+		"""Compute predicted trajectory points for visualization."""
+		if self.ekf is None or not self.ekf_initialized:
+			return []
+		
+		try:
+			# Get trajectory points in 3D
+			traj_3d = self.ekf.simulate_trajectory(T=t_max, step=dt)
+			
+			# # Project to pixels
+			# traj_px = []
+			# for p3d in traj_3d:
+			# 	try:
+			# 		px = rs.rs2_project_point_to_pixel(self.intrinsics, p3d.tolist())
+			# 		traj_px.append((int(px[0]), int(px[1])))
+			# 	except Exception:
+			# 		pass
+			
+			return traj_3d
+		except Exception as e:
+			self.event.emit(f"Trajectory computation failed: {e}")
+			return []
 	
 	# ===== depth_track-style helpers =====
 	def _dt_detect_circle_in_depth(self, depth_u16):
@@ -1044,16 +1113,18 @@ class CameraWorker(QtCore.QThread):
 		cnts, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
 		best_cnt, best_score, found_cxy, found_xyz = None, 1e9, None, None
 		for c in cnts:
-			area = cv2.contourArea(c)
-			if area < 100: continue
+			# area = cv2.contourArea(c)
 			(x,y), r = cv2.minEnclosingCircle(c)
 			P_cam = depth_px_to_world(depth_u16, x, y, self.depth_scale, self.intrinsics, k=1)
-			if r <= 0: continue
-			roundness = area/(np.pi*(r**2))
-			if roundness < 0.4: continue
-			err = abs(r - expected_r_px)
-			if err < best_score:
-				best_score = err; best_cnt = c; found_cxy = (int(x), int(y)); found_xyz = P_cam
+			in_roi, _ = _roi_mask_points_world(P_cam, self.plane, self.roi_dict)
+
+			if np.any(in_roi):
+				if r <= 0: continue
+				# roundness = area/(np.pi*(r**2))
+		
+				err = abs(r - expected_r_px)
+				if err < best_score:
+					best_score = err; best_cnt = c; found_cxy = (int(x), int(y)); found_xyz = P_cam
 
 		if best_cnt is None or found_cxy is None:
 			return None, None, None, None
@@ -1689,6 +1760,13 @@ class MainWindow(QtWidgets.QMainWindow):
 				"}"
 			)
 	
+def _cov3x3(R_in):
+    R = np.asarray(R_in, float)
+    if R.ndim == 1 and R.shape[0] == 3:
+        return np.diag(R)
+    if R.ndim == 2 and R.shape == (3, 3):
+        return R
+    raise ValueError(f"R must be length-3 or 3x3; got shape {R.shape}")
 
 # def predict_radius(calib_r_px, calib_depth_mm, current_depth_mm):
 # 	if current_depth_mm <= 0 or calib_depth_mm is None or calib_r_px is None:

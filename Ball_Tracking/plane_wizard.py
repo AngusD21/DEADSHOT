@@ -46,7 +46,7 @@ class PlaneSetupWizard(QtWidgets.QWidget):
 		
 		self.flip_u = False
 		self.flip_v = False
-		self.flip_n = True
+		self.flip_n = False
 
 		# Layout: GL on the left, controls on the right
 		root = QtWidgets.QHBoxLayout(self)
