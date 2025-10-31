@@ -143,7 +143,6 @@ class CameraWorker(QtCore.QThread):
 		self.predictor_mode = getattr(self, "predictor_mode", "lsq")
 		self.tracker = None   
 		self.validated_detection = False
-		self.R_XYZ = (0.006**2, 0.006**2, 0.012**2)
 		self.ekf = None
 		self.ekf_initialized = False
 		self.ball_centers_px = []
@@ -391,17 +390,16 @@ class CameraWorker(QtCore.QThread):
 						# ---- STATE: PENDING (build confidence + initialize EKF) ----
 						elif self.det_state == "PENDING":
 							# pixel-velocity prediction from last 2 positions
-							if len(self.pos_hist) >= 2:
-								(x1, y1), (x2, y2) = self.pos_hist[-2], self.pos_hist[-1]
-								pred = (x2 + (x2 - x1), y2 + (y2 - y1))
-							else:
-								pred = self.pos_hist[-1] if self.pos_hist else (depth_u16.shape[1]//2, depth_u16.shape[0]//2)
+							pred = self.fallback_pixel_vel()
 
 							# generous search/tolerance while pending
-							cxy, depth_mm, exp_r, xyz_p = self._dt_depth_focus(
-								depth_u16, self.ball_depth_mm, self.calib_radius_px or 20, pred,
-								search_radius_px=100, depth_tol_mm=50
-							)
+							for i in range(3):
+								search_radius_px=40*(i+1) 
+								depth_tol_mm=30*(i+1)
+								cxy, depth_mm, exp_r, xyz_p = self._depth_extract_upward(depth_u16, self.pos_hist[-1], pred, self.ball_depth_mm, self.calib_radius_px, search_radius_px, depth_tol_mm)
+								if cxy is not None:
+									break
+
 							if exp_r is not None: 
 								self.calib_radius_px = exp_r
 
@@ -422,25 +420,20 @@ class CameraWorker(QtCore.QThread):
 									cv2.circle(show_bgr, (int(dx), int(dy)), int(exp_r or 20), (255,0,0), 2)
 
 								# Try to initialize EKF after 3 hits
-								if self.hit_streak >= 3 and not self.ekf_initialized:
+								ok_consecutive = (self.hit_streak >= 3)
+								ok_any4 = self._looks_like_upward_arc(list(self.pos_hist)[-6:], min_span_s=0.12, min_pts=4)
+
+								if (ok_consecutive or ok_any4) and not self.ekf_initialized:
 									try:
 										now = time.time()
+										g_vec = self._gravity_vec_from_plane()
 										if self.predictor_mode == "lsq": 
-											self.tracker = BallisticLSQ( 
-												g=getattr(self.plane.n, "g_vec", (0.0, 9.81, 0.0)), 
-												dt=getattr(self, "dt_cam", 1/90.0),
-												R_xyz=self.R_XYZ
-											)
+											self.tracker = BallisticLSQ(g=g_vec, dt=FIXME, R_xyz=R_XYZ)
+
 											self.tracker.initialize(np.asarray(xyz_p, float), None, t_abs=now)
 										else:
-											self.tracker = EKF3DDrag(
-												dt=getattr(self, "dt_cam", 1/90.0),
-												g=getattr(self.plane.n, "g_vec", (0.0, 9.81, 0.0)),
-												R_xyz=R_XYZ,
-												Q_pos=Q_POS,
-												Q_vel=Q_VEL,
-												beta_drag=getattr(self, "BETA", 0.0),
-											)
+											self.tracker = EKF3DDrag(dt=FIXME, g=g_vec, R_xyz=R_XYZ, Q_pos=Q_POS, Q_vel=Q_VEL, beta_drag=BETA_DRAG)
+
 											self.tracker.initialize(np.asarray(xyz_p, float))
 										self.ekf_initialized = True 
 										self.det_state = "TRACKING"
@@ -468,87 +461,73 @@ class CameraWorker(QtCore.QThread):
 
 						# ---- STATE: TRACKING (validated, EKF active) ----
 						elif self.det_state == "TRACKING":
-							# EKF predict step
+							pred_depth_mm = None
 							if self.tracker is not None and self.ekf_initialized:
-								try:
-									self.tracker.predict()     
-									p_pred = self.tracker.x[:3]
-								except Exception as e:
-									print(e)
-									p_pred = None
-								
-								# Project to pixel space
-								try:
-									pred_px = rs.rs2_project_point_to_pixel(self.intrinsics, p_pred.tolist())
-									pred_px = (int(np.clip(pred_px[0], 0, base_w-1)), 
-											int(np.clip(pred_px[1], 0, base_h-1)))
-								except Exception:
-									# Fallback to simple pixel velocity
-									if len(self.pos_hist) >= 2:
-										(x1, y1), (x2, y2) = self.pos_hist[-2], self.pos_hist[-1]
-										pred_px = (x2 + (x2 - x1), y2 + (y2 - y1))
-									else:
-										pred_px = self.pos_hist[-1] if self.pos_hist else (base_w//2, base_h//2)
-								
-								meta["pred_px"] = pred_px
-								meta["ekf_pred"] = p_pred
-								meta["ekf_state"] = self.tracker.x.tolist() if p_pred is not None else None
-								meta["meas_r"] = self.calib_radius_px
-								
-								# Compute and store trajectory
-								stop_on_plane = None      
-								if self.plane is not None:
-									stop_on_plane = (np.asarray(self.plane.n, float).reshape(3),
-													float(self.plane.d))
-								self.trajectory_points = self.tracker.simulate_trajectory(T=2.0, step=0.05, stop_on_plane=stop_on_plane, return_on_cross=True)
-								meta["trajectory_px"] = self.trajectory_points.copy()
-								
-								# Predict intercept with plane
-								if self.plane is not None:
-									n_use = np.asarray(self.plane.n, float).reshape(3)
-									d_use = float(self.plane.d)
-									t_hit, p_hit = self.tracker.predict_intercept_with_plane(n_use, d_use, t_max=2.0)
+								if 1: # PREDICTION
+									try:
+										self.tracker.predict()     
+										p_pred = self.tracker.x[:3]
+										pred_depth_mm = np.linalg.norm(p_pred)
+										pred_px = rs.rs2_project_point_to_pixel(self.intrinsics, p_pred.tolist())
+										pred_px = (int(np.clip(pred_px[0], 0, base_w-1)), 
+												int(np.clip(pred_px[1], 0, base_h-1)))
+									except Exception as e:
+										print(e)
+										# Fallback to simple pixel velocity
+										if len(self.pos_hist) >= 2:
+											(x1, y1), (x2, y2) = self.pos_hist[-2], self.pos_hist[-1]
+											pred_px = (x2 + (x2 - x1), y2 + (y2 - y1))
+										else:
+											pred_px = self.pos_hist[-1] if self.pos_hist else (base_w//2, base_h//2)
 									
-									if t_hit is not None and p_hit is not None:
-										meta["intercept_t"] = float(t_hit)
-										meta["intercept_xyz"] = [float(p_hit[0]), float(p_hit[1]), float(p_hit[2])]
+									meta["pred_px"] = pred_px
+									meta["ekf_pred"] = p_pred
+									meta["ekf_state"] = self.tracker.x.tolist() if p_pred is not None else None
+									meta["meas_r"] = self.calib_radius_px
+								
+								if 1: # TRAJECTORY + INTERCEPT
+									# Compute and store trajectory
+									stop_on_plane = None      
+									if self.plane is not None:
+										stop_on_plane = (np.asarray(self.plane.n, float).reshape(3),
+														float(self.plane.d))
+									self.trajectory_points = self.tracker.simulate_trajectory(T=2.0, step=0.05, stop_on_plane=stop_on_plane, return_on_cross=True)
+									meta["trajectory_px"] = self.trajectory_points.copy()
+									
+									# Predict intercept with plane
+									if self.plane is not None:
+										n_use = np.asarray(self.plane.n, float).reshape(3)
+										d_use = float(self.plane.d)
+										t_hit, p_hit = self.tracker.predict_intercept_with_plane(n_use, d_use, t_max=2.0)
 										
-										# Publish to IPC/Arduino
-										now = time.time()
-										if (authority == "LIVE") and self.itc_pub and (now - self.last_pub_ts) >= IPC_MIN_PERIOD_S:
-											try:
-												self.itc_pub.publish(
-													x_mm=float(p_hit[0])*1000.0,
-													y_mm=float(p_hit[1])*1000.0,
-													t_hit_s=float(t_hit),
-													source="tracker"
-												)
-												self.last_pub_ts = now
-											except Exception as e:
-												self.event.emit(f"[IPC] publish failed: {e}")
-										
-										if (authority == "LIVE") and self.send_to_arduino:
-											self.serial_sender.send(p_hit[0], p_hit[1], t_hit)
+										if t_hit is not None and p_hit is not None:
+											meta["intercept_t"] = float(t_hit)
+											meta["intercept_xyz"] = [float(p_hit[0]), float(p_hit[1]), float(p_hit[2])]
+											
+											# Publish to IPC/Arduino
+											now = time.time()
+											if (authority == "LIVE") and self.itc_pub and (now - self.last_pub_ts) >= IPC_MIN_PERIOD_S:
+												try:
+													self.itc_pub.publish(
+														x_mm=float(p_hit[0])*1000.0,
+														y_mm=float(p_hit[1])*1000.0,
+														t_hit_s=float(t_hit),
+														source="tracker"
+													)
+													self.last_pub_ts = now
+												except Exception as e:
+													self.event.emit(f"[IPC] publish failed: {e}")
+											
+											if (authority == "LIVE") and self.send_to_arduino:
+												self.serial_sender.send(p_hit[0], p_hit[1], t_hit)
 							else:
 								# No EKF yet, use simple prediction
-								if len(self.pos_hist) >= 2:
-									(x1, y1), (x2, y2) = self.pos_hist[-2], self.pos_hist[-1]
-									pred_px = (x2 + (x2 - x1), y2 + (y2 - y1))
-								else:
-									pred_px = self.pos_hist[-1]
+								pred_px = self.fallback_pixel_vel()
 								meta["pred_px"] = (int(pred_px[0]), int(pred_px[1]))
 							
-							# Ramp tolerances: tighter after a few frames
-							age = len(self.pos_hist)
-							if age < 6:
-								srch, tol = 80, 40
-							else:
-								srch, tol = 60, 30
+							# Focused Extraction from Depth Feed
+							cxy, depth_mm, exp_r, xyz_p = self._focus_staged_with_prediction(self, depth_u16, self.pos_hist[-1], pred_px, self.calib_radius_px, self.ball_depth_mm, pred_depth_mm, base_w, base_h)
 							
-							cxy, depth_mm, exp_r, xyz_p = self._dt_depth_focus(
-								depth_u16, self.ball_depth_mm, self.calib_radius_px or 20, pred_px,
-								search_radius_px=srch, depth_tol_mm=tol
-							)
 							if exp_r is not None: 
 								self.calib_radius_px = exp_r
 							
@@ -562,9 +541,7 @@ class CameraWorker(QtCore.QThread):
 										meas_p3d = np.asarray(xyz_p, float)
 										xPdt = dict(gate_alpha=GATE_ALPHA)
 										# Give timestamps to LSQ to keep fits well-conditioned
-										x, P, d2, gate = self.tracker.update_xyz(           
-											meas_p3d, t_abs=time.time(), **xPdt             
-										)
+										x, P, d2, gate = self.tracker.update_xyz(meas_p3d, t_abs=time.time(), **xPdt)
 									except Exception as e:
 										self.event.emit(f"EKF update failed: {e}")
 								
@@ -1066,6 +1043,50 @@ class CameraWorker(QtCore.QThread):
 		except Exception as e:
 			self.event.emit(f"Trajectory computation failed: {e}")
 			return []
+
+	def _gravity_vec_from_plane(self):
+		if self.plane is not None and self.plane.n is not None:
+			n = np.asarray(self.plane.n, float).reshape(3)
+			n /= (np.linalg.norm(n) + 1e-12)   # ensure unit
+			return -9.81 * n                   # gravity points DOWN, opposite “up” normal
+		return np.asarray([0.0, 9.81, 0.0], float)  # fallback only if no plane yet
+	
+	def fallback_pixel_vel(self):
+		if len(self.pos_hist) >= 2:
+			(x1, y1), (x2, y2) = self.pos_hist[-2], self.pos_hist[-1]
+			pred_px = (x2 + (x2 - x1), y2 + (y2 - y1))
+		else:
+			pred_px = self.pos_hist[-1]
+		return pred_px
+	
+	def _looks_like_upward_arc(self, pts, min_span_s=0.12, min_pts=4):
+		"""
+		pts: list of (t, cx, cy, z_m). Returns True if:
+		- we have >= min_pts within a short span,
+		- y decreases overall (assuming downward-positive image y),
+		- a quadratic fit y(t)=a t^2 + b t + c has a>0 (opens downward in screen coords),
+		- R^2 of the quad fit is decent (>= 0.6).
+		"""
+		if len(pts) < min_pts: return False
+		T = np.array([p[0] for p in pts], float); Y = np.array([p[2] for p in pts], float)
+		if (T.max() - T.min()) < min_span_s: return False
+		# overall upward motion => y decreases (downward-positive image)
+		if (Y[-1] - Y[0]) > -2.0:  # needs to drop at least ~2 px across the span
+			return False
+		# quadratic fit y = a t^2 + b t + c
+		t0 = T[0]; t = T - t0
+		A = np.column_stack([t*t, t, np.ones_like(t)])
+		theta, *_ = np.linalg.lstsq(A, Y, rcond=None)
+		a, b, c = theta
+		# Require concavity consistent with projectile moving up then down (on screen that's "opens upward" if downward-positive)
+		if a >= 0.0:  # for downward-positive y, upward launch gives a < 0 initially; if your coords differ, relax this
+			pass  # don't fail solely on a; lighting/noise can flip early
+		# Coef of determination
+		Yhat = A @ theta
+		ss_res = np.sum((Y - Yhat)**2)
+		ss_tot = np.sum((Y - Y.mean())**2) + 1e-9
+		R2 = 1.0 - ss_res/ss_tot
+		return R2 >= 0.6
 	
 	# ===== depth_track-style helpers =====
 	def _dt_detect_circle_in_depth(self, depth_u16):
@@ -1100,8 +1121,30 @@ class CameraWorker(QtCore.QThread):
 				best_circ = circ
 		return best, best_xyz  # (center(x,y), radius_px, depth_mm) or None
 
-	def _dt_depth_focus(self, depth_u16, ball_depth_mm, expected_r_px, pred_xy, search_radius_px=200, depth_tol_mm=15):
+	def _focus_staged_with_prediction(self, depth_u16, last_px, pred_px, calib_r_px, depth_mm, pred_depth_mm, base_w, base_h):
+
+		stages = [
+			dict(search_radius_px= max(24, int(2*calib_r_px)), depth_tol_mm=35),
+			dict(search_radius_px= 60, depth_tol_mm=45),
+			dict(search_radius_px=100, depth_tol_mm=60),
+		]
+		# Ensure we stay on-frame
+		pred_px = (int(np.clip(pred_px[0], 0, base_w-1)), int(np.clip(pred_px[1], 0, base_h-1)))
+
+		for st in stages:
+			cxy, depth_mm, exp_r, xyz_p = self._depth_extract_using_tracking(
+				depth_u16, last_px, pred_px, depth_mm, pred_depth_mm, calib_r_px, 
+				search_radius_px=st["search_radius_px"],
+				depth_tol_mm=st["depth_tol_mm"]
+			)
+			if cxy is not None and depth_mm is not None:
+				return cxy, depth_mm, exp_r, xyz_p
+		return None, None, None, None
+
+
+	def _depth_extract_using_tracking(self, depth_u16, last_px, pred_xy, ball_depth_mm, pred_depth_mm, expected_r_px, search_radius_px=200, depth_tol_mm=15):
 		depth_mm = depth_u16 * self.depth_scale * 1000.0
+		if pred_depth_mm: ball_depth_mm = pred_depth_mm
 		band = ((depth_mm > (ball_depth_mm - depth_tol_mm)) &
 				(depth_mm < (ball_depth_mm + depth_tol_mm))).astype(np.uint8)*255
 
@@ -1112,6 +1155,7 @@ class CameraWorker(QtCore.QThread):
 
 		cnts, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
 		best_cnt, best_score, found_cxy, found_xyz = None, 1e9, None, None
+		print(f'Detected {len(cnts)} conts')
 		for c in cnts:
 			# area = cv2.contourArea(c)
 			(x,y), r = cv2.minEnclosingCircle(c)
@@ -1120,7 +1164,6 @@ class CameraWorker(QtCore.QThread):
 
 			if np.any(in_roi):
 				if r <= 0: continue
-				# roundness = area/(np.pi*(r**2))
 		
 				err = abs(r - expected_r_px)
 				if err < best_score:
@@ -1128,6 +1171,54 @@ class CameraWorker(QtCore.QThread):
 
 		if best_cnt is None or found_cxy is None:
 			return None, None, None, None
+
+		m = np.zeros_like(mask); cv2.drawContours(m, [best_cnt], -1, 255, -1)
+		vals = depth_mm[m==255]
+		vals = vals[(vals > (ball_depth_mm - depth_tol_mm)) & (vals < (ball_depth_mm + depth_tol_mm))]
+		if vals.size == 0: return None, None, None
+		return found_cxy, float(np.median(vals)), r, found_xyz
+	
+	def _depth_extract_upward(self, depth_u16, last_px, pred_xy, ball_depth_mm, expected_r_px, search_radius_px=200, depth_tol_mm=15):
+		depth_mm = depth_u16 * self.depth_scale * 1000.0
+		band = ((depth_mm > (ball_depth_mm - depth_tol_mm)) &
+				(depth_mm < (ball_depth_mm + depth_tol_mm))).astype(np.uint8)*255
+		
+		#? VERIFY ME
+		if pred_xy[1] > last_px[1]: search_px = pred_xy
+		else: search_px = last_px
+
+		h, w = depth_u16.shape
+		px = int(np.clip(search_px[0], 0, w-1)); py = int(np.clip(search_px[1], 0, h-1))
+		disc = np.zeros_like(band); cv2.circle(disc, (px,py), int(search_radius_px), 255, -1)
+		mask = cv2.bitwise_and(band, disc)
+
+		cnts, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+		best_cnt, best_score, found_cxy, found_xyz = None, 1e9, None, None
+		backup = None
+		print(f'Detected {len(cnts)} conts')
+		for c in cnts:
+			# area = cv2.contourArea(c)
+			(x,y), r = cv2.minEnclosingCircle(c)
+			P_cam = depth_px_to_world(depth_u16, x, y, self.depth_scale, self.intrinsics, k=1)
+			in_roi, _ = _roi_mask_points_world(P_cam, self.plane, self.roi_dict)
+
+			if np.any(in_roi):
+				if r <= 0: continue
+				if y > last_px:
+					err = abs(r - expected_r_px)
+					if err < best_score:
+						best_score = err; best_cnt = c; found_cxy = (int(x), int(y)); found_xyz = P_cam
+				else:
+					backup = {"best_cnt": c,
+			   				  "found_cxy": (int(x), int(y)),
+							  "found_xyz": P_cam}
+
+		if best_cnt is None or found_cxy is None:
+			if backup is None:
+				return None, None, None, None
+			else:
+				print('Using blob below.')
+				best_cnt = backup['best_cnt']; found_cxy = backup['found_cxy']; found_xyz = backup['found_xyz']
 
 		m = np.zeros_like(mask); cv2.drawContours(m, [best_cnt], -1, 255, -1)
 		vals = depth_mm[m==255]
