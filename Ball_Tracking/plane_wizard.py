@@ -213,6 +213,8 @@ class PlaneSetupWizard(QtWidgets.QWidget):
 				small_logo = QtWidgets.QLabel()
 				pm = QtGui.QPixmap(PLANE_W).scaledToHeight(28, QtCore.Qt.SmoothTransformation)
 				small_logo.setPixmap(pm)
+				small_logo.setSizePolicy(QtWidgets.QSizePolicy.Fixed, QtWidgets.QSizePolicy.Fixed)
+				small_logo.setMinimumWidth(pm.width())
 				spaced = QtWidgets.QHBoxLayout()
 				for ch in " PLANE WIZARD ":
 					lbl = QtWidgets.QLabel(ch)
@@ -1217,46 +1219,154 @@ class PlaneSetupWizard(QtWidgets.QWidget):
 		self._update_plane_from_ui()
 
 	def _fit_table_plane(self):
-		"""Fit a plane from points inside the ROI box; seed base pose & zero local adjustments."""
+		"""Fit plane normal via SVD; keep n as-is. Constrain p0 to the projection of
+		ROI box center onto the plane. Choose u,v by projecting ROI X-axis onto the plane,
+		then refine orientation once via minAreaRect to best match (width,length)."""
 		xyz = self.worker.get_point_cloud_snapshot()
 		if xyz is None or xyz.shape[0] < 200:
 			QtWidgets.QMessageBox.information(self, "Plane Fit", "Not enough points.")
 			return
 
-		# ROI mask using the current box
-		c = np.array([self.cx.value(), self.cy.value(), self.cz.value()], float)
-		e = np.array([self.ex.value(), self.ey.value(), self.ez.value()], float)
-		Rb = _R_yxz(self.yaw.value(), self.pitch.value(), self.roll.value())
-		Xloc = (xyz - c) @ Rb
+		# ROI filter using current box pose/orientation
+		c_box = np.array([self.cx.value(), self.cy.value(), self.cz.value()], float)  # ROI box center (world)
+		e = np.array([self.ex.value(), self.ey.value(), self.ez.value()], float)      # half-extents
+		Rb = _R_yxz(self.yaw.value(), self.pitch.value(), self.roll.value())          # ROI box rotation
+		Xloc = (xyz - c_box) @ Rb
 		inside = (np.abs(Xloc[:,0]) <= e[0]) & (np.abs(Xloc[:,1]) <= e[1]) & (np.abs(Xloc[:,2]) <= e[2])
 		pts = xyz[inside]
 		if pts.shape[0] < 200:
 			QtWidgets.QMessageBox.information(self, "Plane Fit", "Not enough points inside ROI.")
 			return
 
-		# Fit plane (normal up-ish)
-		n, d, c_patch, rms = _fit_plane_svd(pts)
+		# --- 1) Fit plane; DO NOT flip n ---
+		n, d, c_patch, rms = _fit_plane_svd(pts)   # n is unit, c_patch any point on plane (e.g., centroid)
 
-		# Pick an in-plane axis u by PCA (stable heading), get v = u × n
-		h = (pts - c_patch) @ n
-		proj = pts - np.outer(h, n)
-		U, S, Vt = np.linalg.svd(proj - proj.mean(axis=0, keepdims=True), full_matrices=False)
-		u = Vt[0]; u = u - (u @ n)*n; u = u / np.linalg.norm(u)
-		v = np.cross(u, n); v = v/np.linalg.norm(v)
+		# --- 2) Constrain plane center p0: project ROI box center onto plane ---
+		# p0 = c_box - (n·c_box + d) n   (keeps colinearity with c_box along n; normal unchanged)
+		p0 = c_box - (n @ c_box + d) * n
+
+		# --- 3) Build a stable in-plane basis seed from the ROI box axes ---
+		# Project the ROI's local X-axis (world) onto the plane to get a strong u seed
+		x_axis_world = Rb[:, 0]                         # ROI box x-axis in world
+		u_seed = x_axis_world - (x_axis_world @ n) * n  # remove normal component
+		nu = np.linalg.norm(u_seed)
+		if nu < 1e-9:
+			# Fallback: PCA direction on projected points (rare degenerate case)
+			rel = pts - p0
+			proj = pts - np.outer((rel @ n), n)
+			Q = proj - proj.mean(axis=0, keepdims=True)
+			_, _, Vt = np.linalg.svd(Q, full_matrices=False)
+			u_seed = Vt[0] - (Vt[0] @ n) * n
+			u_seed /= (np.linalg.norm(u_seed) + 1e-12)
+		else:
+			u_seed /= nu
+		v_seed = np.cross(n, u_seed); v_seed /= (np.linalg.norm(v_seed) + 1e-12)
+
+		# --- 4) Project points to 2D (s,t) in this basis around p0 ---
+		rel = pts - p0
+		s = rel @ u_seed
+		t = rel @ v_seed
+
+		# --- 5) One-shot in-plane orientation via minAreaRect, then match to (width,length) ---
+		# Build 2D point set for OpenCV (float32 Nx1x2)
+		P2 = np.column_stack([s, t]).astype(np.float32).reshape(-1, 1, 2)
+		if P2.shape[0] >= 5:
+			rect = cv2.minAreaRect(P2)   # ((cx,cy), (w_rect, h_rect), angle_deg)
+			(c2x, c2y), (wr, hr), ang = rect
+			# Use angle to rotate (s,t) frame; OpenCV angle is the box rotation in degrees.
+			# Construct rotation in the plane by ang (in degrees, positive CCW).
+			theta = np.deg2rad(ang)
+			ct, st = np.cos(theta), np.sin(theta)
+			# Candidate axes in 3D:
+			u_cand = ct * u_seed + st * v_seed
+			v_cand = -st * u_seed + ct * v_seed
+			u_cand /= (np.linalg.norm(u_cand) + 1e-12)
+			v_cand = np.cross(n, u_cand); v_cand /= (np.linalg.norm(v_cand) + 1e-12)
+
+			# Compare rect side lengths to known table (width along u, length along v)
+			width  = float(self.pl_size_x)
+			length = float(self.pl_size_z)
+
+			# minAreaRect can swap sides; pick orientation that makes (wr,hr) align to (width,length)
+			# We only use it to choose a 90° flip, not to move the center or change n.
+			def side_mismatch(a, b, W, L):
+				# try (a->W, b->L) vs (a->L, b->W), take smaller mismatch
+				return min((abs(a-W)+abs(b-L)), (abs(a-L)+abs(b-W)))
+
+			# Compute size in our (s,t) frame: wr,hr are already in that frame
+			mismatch = side_mismatch(wr, hr, width, length)
+			mismatch_flip = side_mismatch(hr, wr, width, length)
+
+			if mismatch_flip < mismatch:
+				# rotate 90° in-plane
+				u = v_cand
+				v = np.cross(n, u); v /= (np.linalg.norm(v) + 1e-12)
+			else:
+				u = u_cand
+				v = v_cand
+		else:
+			# Too few points for minAreaRect; use seed basis
+			u = u_seed
+			v = v_seed
+
+		# --- 6) Final rotation matrix (keep n column as-is) ---
 		R = np.column_stack([u, n, v])
 
-		# Seed base pose and zero local offsets/rotations
+		# --- 7) Seed base pose and create plane (keep n; p0 constrained to c_box-projection) ---
 		self._pl_R_base = R
-		self._pl_p0_base = c_patch
+		self._pl_p0_base = p0
 		self._pl_off_local[:] = 0.0
 		self._pl_yaw = 0.0; self._pl_pitch = 0.0; self._pl_roll = 0.0
 
-		# Create/refresh the TablePlane and draw
-		self.plane = TablePlane(n=n, p0=c_patch, u=u, v=v, width_m=self.pl_size_x, length_m=self.pl_size_z)
+		self.plane = TablePlane(n=n, p0=p0, u=u, v=v,
+								width_m=self.pl_size_x, length_m=self.pl_size_z)
 		self._update_plane_from_ui()
 
-		QtWidgets.QToolTip.showText(self.mapToGlobal(QtCore.QPoint(0,0)),
-									f"Plane RMS: {rms*1000:.1f} mm on {pts.shape[0]} pts")
+		QtWidgets.QToolTip.showText(
+			self.mapToGlobal(QtCore.QPoint(0,0)),
+			f"Plane RMS: {rms*1000:.1f} mm on {pts.shape[0]} pts"
+		)
+	# def _fit_table_plane(self):
+	# 	"""Fit a plane from points inside the ROI box; seed base pose & zero local adjustments."""
+	# 	xyz = self.worker.get_point_cloud_snapshot()
+	# 	if xyz is None or xyz.shape[0] < 200:
+	# 		QtWidgets.QMessageBox.information(self, "Plane Fit", "Not enough points.")
+	# 		return
+
+	# 	# ROI mask using the current box
+	# 	c = np.array([self.cx.value(), self.cy.value(), self.cz.value()], float)
+	# 	e = np.array([self.ex.value(), self.ey.value(), self.ez.value()], float)
+	# 	Rb = _R_yxz(self.yaw.value(), self.pitch.value(), self.roll.value())
+	# 	Xloc = (xyz - c) @ Rb
+	# 	inside = (np.abs(Xloc[:,0]) <= e[0]) & (np.abs(Xloc[:,1]) <= e[1]) & (np.abs(Xloc[:,2]) <= e[2])
+	# 	pts = xyz[inside]
+	# 	if pts.shape[0] < 200:
+	# 		QtWidgets.QMessageBox.information(self, "Plane Fit", "Not enough points inside ROI.")
+	# 		return
+
+	# 	# Fit plane (normal up-ish)
+	# 	n, d, c_patch, rms = _fit_plane_svd(pts)
+
+	# 	# Pick an in-plane axis u by PCA (stable heading), get v = u × n
+	# 	h = (pts - c_patch) @ n
+	# 	proj = pts - np.outer(h, n)
+	# 	U, S, Vt = np.linalg.svd(proj - proj.mean(axis=0, keepdims=True), full_matrices=False)
+	# 	u = Vt[0]; u = u - (u @ n)*n; u = u / np.linalg.norm(u)
+	# 	v = np.cross(u, n); v = v/np.linalg.norm(v)
+	# 	R = np.column_stack([u, n, v])
+
+	# 	# Seed base pose and zero local offsets/rotations
+	# 	self._pl_R_base = R
+	# 	self._pl_p0_base = c_patch
+	# 	self._pl_off_local[:] = 0.0
+	# 	self._pl_yaw = 0.0; self._pl_pitch = 0.0; self._pl_roll = 0.0
+
+	# 	# Create/refresh the TablePlane and draw
+	# 	self.plane = TablePlane(n=n, p0=c_patch, u=u, v=v, width_m=self.pl_size_x, length_m=self.pl_size_z)
+	# 	self._update_plane_from_ui()
+
+	# 	QtWidgets.QToolTip.showText(self.mapToGlobal(QtCore.QPoint(0,0)),
+	# 								f"Plane RMS: {rms*1000:.1f} mm on {pts.shape[0]} pts")
 
 	def _global_axis_origin(self):
 		"""Axis anchored at the table's physical center: base p0 + (dx*u + dz*v), ignoring local Y offset."""

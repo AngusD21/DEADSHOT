@@ -525,9 +525,11 @@ def qimage_to_bgr_np(qimg: QtGui.QImage) -> np.ndarray:
 	qimg = qimg.convertToFormat(QtGui.QImage.Format_RGBA8888)  # unify
 	w, h = qimg.width(), qimg.height()
 	ptr = qimg.bits()
-	ptr.setsize(qimg.byteCount())
-	arr = np.frombuffer(ptr, np.uint8).reshape(h, w, 4)  # RGBA
-	bgr = cv2.cvtColor(arr, cv2.COLOR_RGBA2BGR)
+	if ptr is not None:
+		ptr.setsize(qimg.byteCount())
+		arr = np.frombuffer(ptr, np.uint8).reshape(h, w, 4)  # RGBA
+		bgr = cv2.cvtColor(arr, cv2.COLOR_RGBA2BGR)
+	else: bgr = None
 	return bgr
 
 def bgr_np_to_qimage(img) -> QtGui.QImage:

@@ -6,6 +6,8 @@ import serial
 
 CTRL_PORT = 48080        # sim -> tracker (mode control)
 INTERCEPT_PORT = 48081   # tracker -> sim (intercept events)
+STATUS_PORT_UI_TO_SIM = 48082
+STATUS_PORT_SIM_TO_UI = 48083
 BIND_ADDR = "127.0.0.1"  # change to LAN IP if processes on different machines
 
 def _mk_recv_sock(port: int) -> socket.socket:
@@ -144,3 +146,73 @@ class InterceptSubscriber:
     def try_get(self) -> Intercept | None:
         try: return self.q.get_nowait()
         except queue.Empty: return None
+
+class _JsonUdpTx:
+    def __init__(self, host="127.0.0.1", port=0):
+        self.addr = (host, int(port))
+        self.s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        self.s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    def send(self, obj: dict):
+        try:
+            self.s.sendto(json.dumps(obj).encode("utf-8"), self.addr)
+        except Exception:
+            pass
+
+class _JsonUdpRx(threading.Thread):
+    def __init__(self, bind_port: int, host="127.0.0.1"):
+        super().__init__(daemon=True)
+        self.addr = (host, int(bind_port))
+        self.s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        self.s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        self.s.bind(self.addr)
+        self._last = None
+        self._alive = True
+        self.start()
+    def run(self):
+        while self._alive:
+            try:
+                data, _ = self.s.recvfrom(65507)
+                self._last = json.loads(data.decode("utf-8"))
+            except Exception:
+                pass
+    def get_last(self): return self._last
+    def close(self):
+        self._alive = False
+        try: self.s.close()
+        except Exception: pass
+
+class UiStatusPublisher:
+    """Deadshot -> Sim"""
+    def __init__(self): self.tx = _JsonUdpTx(port=STATUS_PORT_UI_TO_SIM)
+    def publish(self, *, send_to_arduino: bool, mirror_mode: bool, plane_w_mm=None, plane_l_mm):
+        self.tx.send({
+            "app":"deadshot", "ts": int(time.time()*1000),
+            "send_to_arduino": bool(send_to_arduino),
+            "mirror_mode": bool(mirror_mode),
+            "plane_l_mm": int(plane_w_mm),
+            "plane_w_mm": int(plane_l_mm)
+        })
+
+class SimStatusPublisher:
+    """Sim -> Deadshot"""
+    def __init__(self): self.tx = _JsonUdpTx(port=STATUS_PORT_SIM_TO_UI)
+    def publish(self, *, mirror_mode: bool, receiving_from_ui: bool,  plane_w_mm=None, plane_l_mm):
+        self.tx.send({
+            "app":"sim", "ts": int(time.time()*1000),
+            "mirror_mode": bool(mirror_mode),
+            "receiving_from_ui": bool(receiving_from_ui),
+            "plane_l_mm": int(plane_w_mm),
+            "plane_w_mm": int(plane_l_mm)
+        })
+
+class UiStatusSubscriber:
+    """Sim listens to UI"""
+    def __init__(self): self.rx = _JsonUdpRx(bind_port=STATUS_PORT_UI_TO_SIM)
+    def latest(self): return self.rx.get_last()
+    def close(self): self.rx.close()
+
+class SimStatusSubscriber:
+    """Deadshot listens to Sim"""
+    def __init__(self): self.rx = _JsonUdpRx(bind_port=STATUS_PORT_SIM_TO_UI)
+    def latest(self): return self.rx.get_last()
+    def close(self): self.rx.close()

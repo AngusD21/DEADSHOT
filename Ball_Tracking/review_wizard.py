@@ -360,6 +360,8 @@ class ReviewWizard(QtWidgets.QWidget):
 			small_logo = QtWidgets.QLabel()
 			pm = QtGui.QPixmap(PLAY_W).scaledToHeight(28, QtCore.Qt.SmoothTransformation)
 			small_logo.setPixmap(pm)
+			small_logo.setSizePolicy(QtWidgets.QSizePolicy.Fixed, QtWidgets.QSizePolicy.Fixed)
+			small_logo.setMinimumWidth(pm.width())
 	
 		for ch in " REVIEW WIZARD ":
 			lbl = QtWidgets.QLabel(ch); lbl.setObjectName("titleLabel"); spaced.addWidget(lbl, 1, QtCore.Qt.AlignCenter)
@@ -965,7 +967,7 @@ class ReviewWizard(QtWidgets.QWidget):
 
 			if p_ball_local is not None and np.isfinite(r_m) and r_m > 0:
 				D = np.linalg.norm(P - p_ball_local.reshape(1,3), axis=1)
-				sel = D <= (2.0 * r_m)
+				sel = D <= (10.0 * r_m)
 				rgba[sel, :3] = [0.2, 0.8, 1.0]    # bright blue
 				rgba[~sel, :3] = [0.58, 0.58, 0.58]
 		
