@@ -6,9 +6,9 @@ from PyQt5 import QtCore, QtGui, QtWidgets
 import pyqtgraph as pg
 import pyqtgraph.opengl as gl
 
-from Ball_Tracking.graphics_objects import  AspectImageView, BackgroundLogo, CollapsibleCard, RangeSlider, AxisGlyph, _apply_overlays, _apply_rotation, bgr_np_to_qimage, qimage_to_bgr_np
+from Ball_Tracking.graphics_objects import  AspectImageView, BackgroundLogo, CollapsibleCard, RangeSlider, AxisGlyph, _apply_overlays, _apply_rotation, _mask_radius_from_plane_center, bgr_np_to_qimage, qimage_to_bgr_np
 from Ball_Tracking.graphics_objects import  _backing_spin, _colored_span, _link_half_to_span, _link_span_to_half,make_full_slider_row, _span_box
-from Ball_Tracking.plane_math import TablePlane, _R_from_n_and_u, _R_yxz, _RzRyRx, _box_mask, _euler_from_R_yxz, _fit_plane_svd, _project_uvn, overlay_plane_and_roi_on_bgr
+from Ball_Tracking.plane_math import TablePlane, _R_from_n_and_u, _R_yxz, _RzRyRx, _box_mask, _euler_from_R_yxz, _fit_plane_svd, _project_uvn, _roi_square_uv_poly, overlay_plane_and_roi_on_bgr
 from Ball_Tracking.plane_math import _plane_R_from_base_and_loc, _plane_corners_world, _plane_p0_from_base_and_loc, _corners_world, _roi_corners_world
 
 PLANE_W = "Assets/PLANE_W.png"
@@ -630,7 +630,8 @@ class PlaneSetupWizard(QtWidgets.QWidget):
 		if idx == 0:
 			xyz = self.worker.get_point_cloud_snapshot()
 			if xyz is not None and xyz.shape[0] > 0 and self.plane is not None:
-				m8 = self._mask_radius_from_plane_center(xyz, 5)
+				p0 = self._plane_center_world()
+				m8 = _mask_radius_from_plane_center(p0, xyz, 5)
 				xyz_vis = xyz[m8]
 			else:
 				m8 = None
@@ -696,7 +697,8 @@ class PlaneSetupWizard(QtWidgets.QWidget):
 				else: self.sp_vn.setData([], [])
 				return
 
-			m8 = self._mask_radius_from_plane_center(xyz, 2)
+			p0 = self._plane_center_world()
+			m8 = _mask_radius_from_plane_center(p0, xyz, 2)
 			if not m8.any():
 				idx2 = self.plane2dTabs.currentIndex()
 				if idx2 == 0: self.sp_uv.setData([], [])
@@ -816,7 +818,7 @@ class PlaneSetupWizard(QtWidgets.QWidget):
 
 				# --- UV uses the rectangle polygon derived from min/max ---
 				if idx2 == 0:
-					UVx, UVy = self._roi_square_uv_poly(uvn)
+					UVx, UVy = _roi_square_uv_poly(uvn)
 					self.uv_roi.setData(UVx, UVy)   # closed loop
 
 				# --- UN / VN keep the 12-edge wireframe (your existing code) ---
@@ -1526,21 +1528,6 @@ class PlaneSetupWizard(QtWidgets.QWidget):
 		upper_ccw = _ccw_on_face(upper_idxs)
 
 		return np.concatenate([lower_ccw, upper_ccw])
-
-	def _roi_square_uv_poly(self, uvn: np.ndarray):
-
-		assert uvn.shape == (8, 3)
-		U = uvn[:, 0]
-		V = uvn[:, 2]
-
-		# The ROI in u–v is axis-aligned ⇒ corners are at (min/max U) × (min/max V)
-		umin, umax = float(U.min()), float(U.max())
-		vmin, vmax = float(V.min()), float(V.max())
-
-		# Order consistently (CCW): (umin,vmin) → (umax,vmin) → (umax,vmax) → (umin,vmax) → back to start
-		UVx = np.array([umin, umax, umax, umin, umin], dtype=float)
-		UVy = np.array([vmin, vmin, vmax, vmax, vmin], dtype=float)
-		return UVx, UVy
 #=========================================================
 
 #================ Graphics ===============================
@@ -1553,10 +1540,6 @@ class PlaneSetupWizard(QtWidgets.QWidget):
 		# Try worker first, else fall back to (0,0,0)
 		p = getattr(self.worker, "get_camera_origin_world", lambda: None)()
 		return p if p is not None else np.zeros(3)
-
-	def _mask_radius_from_plane_center(self, xyz, rad):
-		p0 = self._plane_center_world()
-		return np.linalg.norm(xyz - p0[None, :], axis=1) <= rad
 
 	def _apply_jet_colour_by_cam_dist(self, xyz):
 		"""Return RGB in [0,1] using JET mapping of distance to camera (auto range)."""

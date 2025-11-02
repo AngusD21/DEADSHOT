@@ -156,6 +156,20 @@ def _euler_from_R_yxz(R):
 	roll  =  np.degrees(np.arctan2(R[1,0], R[1,1]))
 	return _wrap_deg(yaw), _wrap_deg(pitch), _wrap_deg(roll)
 
+def _roi_square_uv_poly(uvn: np.ndarray):
+	assert uvn.shape == (8, 3)
+	U = uvn[:, 0]
+	V = uvn[:, 2]
+
+	# The ROI in u–v is axis-aligned ⇒ corners are at (min/max U) × (min/max V)
+	umin, umax = float(U.min()), float(U.max())
+	vmin, vmax = float(V.min()), float(V.max())
+
+	# Order consistently (CCW): (umin,vmin) → (umax,vmin) → (umax,vmax) → (umin,vmax) → back to start
+	UVx = np.array([umin, umax, umax, umin, umin], dtype=float)
+	UVy = np.array([vmin, vmin, vmax, vmax, vmin], dtype=float)
+	return UVx, UVy
+
 def _roi_corners_world(p0, u, v, n, w, l, y0, y1, mirror_x, mirror_z, ex, ez):
 
 	hx, hz = 0.5*w, 0.5*l
@@ -389,6 +403,15 @@ def roi_box_edges_px_from_overlay(*, p0, u, v, n, width_m, length_m, intr, y_min
 def _roi_mask_points_world(P_cam, p, r):
 	y_min = r["y_min"]
 	y_max = r["y_max"]
+	x     = r["x_extend"]
+	z     = r["z_extend"]
+	mx    = r["mirror_x"]
+	mz    = r["mirror_z"]
+	return roi_mask_points_world(P_cam, p.p0, p.u, p.v, p.n, p.width_m, p.length_m, y_min, y_max, x, z, mx, mz)
+
+def _roi_mask_extended_h(P_cam, p, r):
+	y_min = r["y_min"]
+	y_max = r["y_max"]+2.0
 	x     = r["x_extend"]
 	z     = r["z_extend"]
 	mx    = r["mirror_x"]

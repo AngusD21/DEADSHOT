@@ -766,3 +766,5 @@ def _expected_ball_radius_px(depth_mm, intrinsics) -> float | None:
 		depth_m = float(depth_mm) / 1000.0
 		return (PINGPONG_RADIUS_MM / 1000.0) * float(intrinsics.fx) / depth_m
 	
+def _mask_radius_from_plane_center(p0, xyz, rad):
+		return np.linalg.norm(xyz - p0[None, :], axis=1) <= rad
