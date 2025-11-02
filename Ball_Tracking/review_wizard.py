@@ -24,6 +24,9 @@ from Ball_Tracking.plane_math import (
 	TablePlane,
 	roi_mask_points_world,
 )
+from Ball_Tracking.predictor_testing import PredictorTestTab
+from Ball_Tracking.ekf import KalmanFilter3D, EKF3DDrag, BallisticLSQ
+from Ball_Tracking.predictor_testing import integrate_predictor_test_with_wizard
 
 PLANE_W = "Assets/PLANE_W.png"
 PLAY_W = "Assets/PLAY_W.png"
@@ -366,6 +369,15 @@ class ReviewWizard(QtWidgets.QWidget):
 		lvn.addWidget(self.plot_vn, 1)
 		self.tabs.addTab(tab_vn, "Projected: Z")
 
+		# --- Predictor Test Panel Integration ---
+		try:
+			QtCore.QTimer.singleShot(100, lambda: integrate_predictor_test_with_wizard(self))
+			self.predictor_test_tab = PredictorTestTab(self)
+			self.tabs.addTab(self.predictor_test_tab, "Predictor Test")
+		except ImportError as e:
+			print(f"Could not load Predictor Test tab: {e}")
+			self.predictor_test_tab = None
+
 		# --- onion-skin pools for traj history (2D) ---
 		self._traj2d_uv = []
 		self._traj2d_un = []
@@ -448,6 +460,10 @@ class ReviewWizard(QtWidgets.QWidget):
 		right.addWidget(self.btn_load)
 
 		# Options card
+		# Create stacked widget to switch between Display Options and Predictor Test
+		self.context_stack = QtWidgets.QStackedWidget()
+		
+		# Page 0: Display Options (default for most tabs)
 		opts = QtWidgets.QGroupBox("Display Options")
 		f = QtWidgets.QFormLayout(opts); f.setLabelAlignment(QtCore.Qt.AlignLeft)
 
@@ -466,7 +482,15 @@ class ReviewWizard(QtWidgets.QWidget):
 		for c in (self.chk_plane, self.chk_path, self.chk_draw_balls, self.chk_accum, self.chk_fade, self.chk_track):
 			c.setChecked(True)
 			f.addRow(c)
-		right.addWidget(opts)
+		
+		self.context_stack.addWidget(opts)  # Index 0
+		
+		# Page 1: Predictor Test Panel (for UV tab)
+		# This will be populated by integrate_predictor_test_with_wizard
+		self.predictor_test_placeholder = QtWidgets.QWidget()
+		self.context_stack.addWidget(self.predictor_test_placeholder)  # Index 1
+		
+		right.addWidget(self.context_stack)
 
 		right.addStretch(1)
 
@@ -481,12 +505,16 @@ class ReviewWizard(QtWidgets.QWidget):
 		self._auto_load_latest_capture()
 
 	def _on_tab_changed(self, idx: int):
+		if idx == 5 and hasattr(self, 'predictor_panel'):  # UV tab
+			self.context_stack.setCurrentIndex(1)  # Predictor test panel
+		else:
+			self.context_stack.setCurrentIndex(0)  # Display options
+			
 		if hasattr(self, "scrub"):
 			self.scrub.blockSignals(True)
 			self.scrub.setValue(self.cur_idx)
 			self.scrub.blockSignals(False)
 		self.render_current()
-		# QtCore.QTimer.singleShot(0, self._finalize_tab_paint)
 
 	def _wire_events(self):
 		self.btn_return.clicked.connect(self.request_return.emit)
