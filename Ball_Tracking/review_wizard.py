@@ -3,12 +3,15 @@ import os, json, math, cv2, numpy as np
 import time
 from dataclasses import dataclass
 from typing import Optional, List, Dict, Tuple
+from pathlib import Path
+import re
+import traceback
 
 from PyQt5 import QtCore, QtGui, QtWidgets
 import pyqtgraph as pg
 import pyqtgraph.opengl as gl
 
-from Ball_Tracking.graphics_objects import AspectImageView, AxisGlyph, CollapsibleCard, TimelineBar, bgr_np_to_qimage
+from Ball_Tracking.graphics_objects import AspectImageView, AxisGlyph, CollapsibleCard, TimelineBar, _expected_ball_radius_px, bgr_np_to_qimage
 from Ball_Tracking.plane_math import (
 	_roi_mask_points_world,
 	colourise_depth,
@@ -105,10 +108,10 @@ class ReviewCapture:
 		self.intrinsics = intrinsics
 		self.detect_type = detect_type
 		self.fps = float(fps) / self.keep_every
-		self.pre_len = int(PREBUFFER_SEC * fps / self.keep_every)
+		# self.pre_len = int(PREBUFFER_SEC * fps / self.keep_every)
 		self.post_len = int(POSTBUFFER_SEC * fps / self.keep_every)
-		self.prebuffer = deque(maxlen=self.pre_len)
-		self.meta_pre = deque(maxlen=self.pre_len)
+		# self.prebuffer = deque(maxlen=self.pre_len)
+		# self.meta_pre = deque(maxlen=self.pre_len)
 		self.active = False
 		self.frames = []
 		self.meta = []
@@ -120,6 +123,9 @@ class ReviewCapture:
 		self._plane = None
 		self._roi = None
 		self.mode = None
+		
+		# Add this flag to prevent duplicate prebuffer addition
+		self._prebuffer_copied = False
 
 	def _maybe_keep(self):
 		self.counter += 1
@@ -129,50 +135,60 @@ class ReviewCapture:
 		return False
 
 	def tick(self, depth_image_u16, meta_dict):
-		if not self.enabled: return
-		if not self._maybe_keep(): return
-		self.prebuffer.append(depth_image_u16.copy())
-		self.meta_pre.append(dict(meta_dict))
-
+		if not self.enabled: 
+			return
+		if not self._maybe_keep(): 
+			return
+		
+		# If recording is active, add to main frames
 		if self.active:
 			self.frames.append(depth_image_u16.copy())
 			self.meta.append(dict(meta_dict))
-
+			
 			if meta_dict.get("meas_px") is not None:
 				self.detected_frame_count += 1
+		# else:
+		# 	# Not recording yet - maintain prebuffer
+		# 	self.prebuffer.append(depth_image_u16.copy())
+		# 	self.meta_pre.append(dict(meta_dict))
 
 	def start(self):
-		if not self.enabled or self.active: return
+		if not self.enabled or self.active: 
+			return
+		
 		self.active = True
-		self.frames = list(self.prebuffer)
-		self.meta = list(self.meta_pre)
+		
+		# Copy prebuffer to frames
+		# self.frames = list(self.prebuffer)
+		# self.meta = list(self.meta_pre)
+		
+		# Set flag so future tick() calls don't add prebuffer frames again
+		self._prebuffer_copied = True
 
 	def stop_and_render(self):
 		if not (self.enabled and self.active):
 			self.active = False
+			self._prebuffer_copied = False  # Reset for next capture
 			return
 
 		timestamp = time.strftime("%Y%m%d_%H%M%S")
 		sess_dir = os.path.join(self.out_dir, f"session_{timestamp}")
 		os.makedirs(sess_dir, exist_ok=True)
 
-		# Build session header on meta[0] (without clobbering existing per-frame keys)
+		# Build session header on meta[0]
 		if len(self.meta) > 0:
 			m0 = self.meta[0]
-			# Always keep the original per-frame keys; just add defaults if missing
 			m0.setdefault("depth_scale", float(self.depth_scale))
 			m0.setdefault("detect_type", str(self.detect_type))
 			intr_json = _coerce_intrinsics_for_json(self.intrinsics)
 			if intr_json: m0.setdefault("intrinsics", intr_json)
 
-			# Table plane / ROI / mode (only once)
 			if getattr(self, "_plane", None):
-				pl = self._plane  # TablePlane object (copy assigned in set_table_plane)
+				pl = self._plane
 				m0.setdefault("pl_p0", list(map(float, pl.p0)))
 				m0.setdefault("pl_u",  list(map(float, pl.u)))
 				m0.setdefault("pl_v",  list(map(float, pl.v)))
 				m0.setdefault("pl_n",  list(map(float, pl.n)))
-				# width/length may be attributes on your TablePlane; guard if absent
 				if hasattr(pl, "width_m"):  m0.setdefault("pl_w", float(pl.width_m))
 				if hasattr(pl, "length_m"): m0.setdefault("pl_l", float(pl.length_m))
 
@@ -182,7 +198,6 @@ class ReviewCapture:
 
 			if self.mode: m0["mode"] = self.mode
 
-			# Session stats
 			m0["detected_frame_count"] = int(self.detected_frame_count)
 			m0["saved_frame_count"] = int(len(self.frames))
 			m0["fps_saved"] = float(self.fps)
@@ -193,9 +208,8 @@ class ReviewCapture:
 			arr = np.stack(self.frames, axis=0).astype(np.uint16)
 			np.savez_compressed(depth_npz, depth_u16=arr)
 
-		# Clean and write meta.json (preserve every per-frame key incl. EKF fields)
+		# Meta with EKF summary
 		meta_path = os.path.join(sess_dir, "meta.json")
-		# Lightweight EKF summary across frames (presence of ekf_state indicates EKF active)
 		ekf_active = 0
 		ekf_pred_cnt = 0
 		intercepts = 0
@@ -204,12 +218,13 @@ class ReviewCapture:
 				if "ekf_state" in md: ekf_active += 1
 				if "ekf_pred" in md: ekf_pred_cnt += 1
 				if "intercept_t" in md and md["intercept_t"] is not None: intercepts += 1
+		
 		summary = {
 			"ekf_active_frames": ekf_active,
 			"ekf_pred_frames": ekf_pred_cnt,
 			"intercepts_predicted": intercepts,
 		}
-		# Embed the summary in meta[0] (don’t overwrite if caller already set)
+		
 		if len(self.meta) > 0:
 			self.meta[0].setdefault("session_summary", summary)
 
@@ -224,15 +239,12 @@ class ReviewCapture:
 		self.frames.clear()
 		self.meta.clear()
 		self.detected_frame_count = 0
+		self._prebuffer_copied = False  # Reset flag for next capture
 
 	def set_table_plane(self, overlay: TablePlane, roi: dict, mode: str):
-		# overlay with keys: 'p0','u','v','normal'
 		self._plane = overlay
 		self._roi = roi
 		self.mode = mode
-		print('good')
-
-# ---------------------------- Main Widget ---------------------------
 
 class ReviewWizard(QtWidgets.QWidget):
 	request_return = QtCore.pyqtSignal()  # Return to main UI
@@ -275,11 +287,21 @@ class ReviewWizard(QtWidgets.QWidget):
 
 		# --- Video tab ---
 		tab_video = QtWidgets.QWidget()
+
+		# Header with stage info
+		header = QtWidgets.QHBoxLayout()
+		self.lbl_state = QtWidgets.QLabel("State: IDLE")
+		self.lbl_state.setStyleSheet("font-weight: bold; font-size: 12pt;")
+		header.addWidget(self.lbl_state)
+		header.addStretch()
+		
 		vlay = QtWidgets.QVBoxLayout(tab_video); vlay.setContentsMargins(0,0,0,0); vlay.setSpacing(6)
 		self.lbl_video = QtWidgets.QLabel(); self.lbl_video.setAlignment(QtCore.Qt.AlignCenter)
 		self.lbl_video.setStyleSheet("background:#000;")
 		self.lbl_video.setMinimumSize(640, 480)
+		vlay.addLayout(header)
 		vlay.addWidget(self.lbl_video, 1)
+
 		self.tabs.addTab(tab_video, "Video")
 
 		# --- 3D tab ---
@@ -332,6 +354,10 @@ class ReviewWizard(QtWidgets.QWidget):
 		lvn.addWidget(self.plot_vn, 1)
 		self.tabs.addTab(tab_vn, "Projected: Z")
 
+		# DEBUG
+		# self.debug_viewer = DetectionDebugViewer()
+		# self.tabs.addTab(self.debug_viewer, "Detection Debug")
+
 		# Scrubber + controls
 		ctrl = QtWidgets.QHBoxLayout(); ctrl.setContentsMargins(0,0,0,0); ctrl.setSpacing(8)
 		self.btn_play = QtWidgets.QPushButton("Play"); self.btn_play.setCheckable(True)
@@ -379,7 +405,7 @@ class ReviewWizard(QtWidgets.QWidget):
 
 		# Colour by
 		self.cmb_colour = QtWidgets.QComboBox()
-		self.cmb_colour.addItems(["Depth", "Region", "Ball Points"])  # applies where relevant
+		self.cmb_colour.addItems(["Depth", "Region", "Ball Points", "Prediction", "Depth Band", "Band + Pred"])  # applies where relevant
 		f.addRow("Colour by", self.cmb_colour)
 
 		# Toggles
@@ -403,6 +429,8 @@ class ReviewWizard(QtWidgets.QWidget):
 		# initial state
 		self.tabs.currentChanged.connect(self._on_tab_changed)
 		right_panel.setFixedWidth(360)
+
+		self._auto_load_latest_capture()
 
 	def _on_tab_changed(self, idx: int):
 		if hasattr(self, "scrub"):
@@ -429,21 +457,16 @@ class ReviewWizard(QtWidgets.QWidget):
 		self.chk_fade.toggled.connect(self._on_fade_toggled)
 
 	# ---------------- Load & session ----------------
-	def _on_load(self):
-		# Allow loading either a session folder or a meta.json file
-		path = QtWidgets.QFileDialog.getExistingDirectory(self, "Select review session folder", directory="captures")
-		if not path:
-			return
-		sess_dir = path
+	def _load_session_dir(self, sess_dir: str) -> bool:
 		meta = os.path.join(sess_dir, "meta.json")
 		video = os.path.join(sess_dir, "review.mp4")
 		depth_npz = os.path.join(sess_dir, "depth_frames.npz")  # optional
+
 		if not os.path.exists(meta):
 			QtWidgets.QMessageBox.warning(self, "Missing file", "meta.json not found in the selected folder.")
-			return
+			return False
 
 		has_video = os.path.exists(video)
-		depth_npz = os.path.join(sess_dir, "depth_frames.npz")
 		has_depth_pack = os.path.exists(depth_npz)
 
 		if not (has_video or has_depth_pack):
@@ -451,22 +474,22 @@ class ReviewWizard(QtWidgets.QWidget):
 				self, "Missing files",
 				"Need either review.mp4 or depth_frames.npz in the selected folder."
 			)
-			return
+			return False
 
 		# Close previous
 		if self.cap is not None:
-			self.cap.release(); self.cap = None
+			self.cap.release()
+			self.cap = None
 
 		self.data = ReviewData()
 		self.data.session_dir = sess_dir
 		self.data.meta_path = meta
-		# self.data.video_path = video if has_video else None
 		try:
 			with open(meta, "r", encoding="utf-8") as f:
 				self.data.meta = json.load(f)
 		except Exception as e:
 			QtWidgets.QMessageBox.critical(self, "Invalid meta.json", str(e))
-			return
+			return False
 
 		# Intrinsics / scale (try meta[0])
 		if self.data.meta:
@@ -480,34 +503,24 @@ class ReviewWizard(QtWidgets.QWidget):
 				u  = np.array(m0["pl_u"],  float)
 				v  = np.array(m0["pl_v"],  float)
 				n  = np.array(m0["pl_n"],  float)
-				w  = np.array(m0["pl_w"],  float)
-				l  = np.array(m0["pl_l"],  float)
+				w  = float(m0.get("pl_w", m0.get("pl_width", 0.7)))
+				l  = float(m0.get("pl_l", m0.get("pl_length", 0.7)))
 				self.data.table_plane = TablePlane(n=n/np.linalg.norm(n), p0=p0, u=u/np.linalg.norm(u), v=v/np.linalg.norm(v), width_m=w, length_m=l)
-			
+
 			if all(k in m0 for k in ("y_min","y_max","x_extend","z_extend","mirror_x","mirror_z")):
 				self.data._roi = {}
 				for kk in ("y_min","y_max","x_extend","z_extend","mirror_x","mirror_z"):
 					self.data._roi[kk] = m0[kk]
 
-		 # Try depth pack first (preferred)
+		# Prefer depth pack
 		self.data.depth_frames = self._load_depth_pack(depth_npz) if os.path.isfile(depth_npz) else None
 		if self.data.depth_frames is not None:
 			self.cap = None
 			total = int(self.data.depth_frames.shape[0])
-			print("[Review] Using depth-frames playback.")
+			print(f"[Review] Using depth-frames playback. ({total} frames)")
 		else:
-			print('Failed bruh')
-
-		use_depth_path = (self.data.depth_frames is not None)
-		if use_depth_path:
-			self.cap = None
-			total = int(self.data.depth_frames.shape[0])
-		# else:
-		# 	self.cap = cv2.VideoCapture(self.data.video_path)
-		# 	if not self.cap.isOpened():
-		# 		QtWidgets.QMessageBox.critical(self, "Open failed", f"Could not open video: {self.data.video_path}")
-		# 		return
-		# 	total = int(self.cap.get(cv2.CAP_PROP_FRAME_COUNT))
+			print("[Review] Failed to load depth pack.")
+			return False
 
 		# Scrubber range + time label
 		self.scrub.blockSignals(True)
@@ -520,6 +533,13 @@ class ReviewWizard(QtWidgets.QWidget):
 		self.cur_idx = 0
 		self.render_current()
 		self._refresh_timeline()
+		return True
+	
+	def _on_load(self):
+		path = QtWidgets.QFileDialog.getExistingDirectory(self, "Select review session folder", directory="captures")
+		if not path:
+			return
+		self._load_session_dir(path)
 
 	def _load_depth_pack(self, path: str):
 		"""Load depth frames from NPZ or NPY. Returns (N,H,W) uint16 or None."""
@@ -596,6 +616,44 @@ class ReviewWizard(QtWidgets.QWidget):
 			self.timeline.set_index(self.cur_idx)
 
 	# ---------------- Playback ----------------
+	def _auto_load_latest_capture(self) -> bool:
+		try:
+			latest = self._find_latest_capture_dir()
+			if not latest:
+				print("[Review] No captures found.")
+				return False
+			print(f"[Review] Auto-loading latest capture: {latest}")
+			self._load_session_dir(str(latest))
+			return True
+		except Exception as e:
+			print("[Review] Auto-load failed:", e)
+			traceback.print_exc()
+			return False
+	
+	def _find_latest_capture_dir(self) -> Path | None:
+		root = Path("captures")
+
+		# collect all folders (root included if it's a dir)
+		dirs = [p for p in root.rglob("*") if p.is_dir()]
+		if not dirs:
+			return None
+		def _ctime(path: Path) -> float:
+			try:
+				return path.stat().st_ctime 
+			except Exception:
+				try:
+					return path.stat().st_mtime
+				except Exception:
+					return 0.0
+
+		dirs.sort(key=_ctime, reverse=True)
+
+		for d in dirs:
+			if d.name.lower().startswith("session"):
+				return d
+
+		return None
+		
 	def _fps(self) -> float:
 		if self.cap is None:
 			return 30.0
@@ -719,6 +777,13 @@ class ReviewWizard(QtWidgets.QWidget):
 
 		# Grab per-frame meta
 		m = self._meta_at(idx) or {}
+		debug = m.get("debug", None)
+		state = "IDLE"
+		if debug is None:
+			self.lbl_state.setText(f"No debug available.")
+		else:
+			state = debug.get("state", "UNKNOWN")
+			self.lbl_state.setText(f"State: {state}")
 
 		mode = self.cmb_colour.currentText()
 
@@ -768,6 +833,111 @@ class ReviewWizard(QtWidgets.QWidget):
 					x, y = px_all[k,0], px_all[k,1]
 					if 0 <= x < W and 0 <= y < H:
 						img[y, x] = (255, 200, 50)  # BGR cyan-ish; tweak to taste
+	
+		elif mode == "Prediction":
+			if state in ["TRACKING", "PENDING"] and debug is not None:
+				if state == "PENDING":
+					pred = debug.get("prediction")
+					rad = debug.get("calib_radius_px")
+				else:
+					pred = m.get("pred_px")
+					rad = m.get("pred_r")
+
+				if pred is not None:
+					if img.ndim == 3 and img.shape[2] == 3:
+						img_gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)   # (H,W)
+						img = cv2.cvtColor(img_gray, cv2.COLOR_GRAY2BGR) 
+
+					h, w = img.shape[:2]
+					px = int(np.clip(pred[0], 0, w-1))
+					py = int(np.clip(pred[1], 0, h-1))
+					cv2.circle(img, (px, py), int(rad), (255, 0, 255), 2, lineType=cv2.LINE_AA)
+	
+
+		elif mode == "Depth Band" or  mode == "Band + Pred" or mode == "Band + Pred + Height":
+			# === Thresholded band mask: depth ∈ [center±tol], no tinting ===
+			depth_u16 = self.data.depth_frames[idx]
+			scale_mm = float(self.data.depth_scale or 0.001) * 1000.0
+			depth_mm = depth_u16.astype(np.float32) * scale_mm
+
+			debug = m.get("debug") or {}
+			state = (debug.get("state") or m.get("det_state") or "UNKNOWN")
+
+			if state in ["TRACKING", "PENDING"] and debug is not None:
+				if state == "PENDING":
+					pred = debug.get("prediction")
+					rad = debug.get("calib_radius_px")
+					ball_depth_mm = debug.get("ball_depth_mm")
+					
+				else:
+					pred = m.get("pred_px")
+					rad = m.get("pred_r")
+					ball_depth_mm = m.get("pred_depth")
+					# rad = m.get("meas_r")
+
+				stages = debug.get("stages")
+				params = stages[-1]["params"]
+				search_radius_px = params["search_radius_px"]
+				depth_tol_mm = params["depth_tol_mm"]
+				prev_pos = debug.get("pos_history")
+
+				band = ((depth_mm > (ball_depth_mm - depth_tol_mm)) &
+						(depth_mm < (ball_depth_mm + depth_tol_mm))).astype(np.uint8) * 255
+
+				# Show the raw thresholded mask (binary); convert to BGR so downstream draws still work
+				if mode == "Depth Band":
+					img = cv2.cvtColor(band, cv2.COLOR_GRAY2BGR)
+				elif mode == "Band + Pred":
+					# Stage 2: Search disc at prediction
+					h, w = depth_u16.shape
+					px = int(np.clip(pred[0], 0, w-1))
+					py = int(np.clip(pred[1], 0, h-1))
+					disc = np.zeros_like(band)
+					cv2.circle(disc, (px, py), int(search_radius_px), 255, -1)
+					mask = cv2.bitwise_and(band, disc)
+
+					# Show binary mask, then overlay the prediction circle in colour
+					vis = cv2.cvtColor(mask, cv2.COLOR_GRAY2BGR)
+
+					# choose ring radius (measured first, then calib, then default)
+					ring_r = (m.get("meas_r") or m.get("meas_radius_px") or
+							debug.get("calib_radius_px") or 20)
+
+					# Draw colourful ring (magenta) + small centre dot (white)
+					# cv2.circle(vis, (px, py), int(search_r_px), (200, 200, 200), 1, lineType=cv2.LINE_AA)  # optional: show search disc edge
+					cv2.circle(vis, (px, py), int(ring_r), (255, 0, 255), 2, lineType=cv2.LINE_AA)
+					# cv2.circle(vis, (px, py), 3, (255, 255, 255), -1, lineType=cv2.LINE_AA)
+
+					img = vis
+				
+				elif mode == "Band + Pred + Height":
+					# Stage 2: Search disc at prediction
+					h, w = depth_u16.shape
+					px = int(np.clip(pred[0], 0, w-1))
+					py = int(np.clip(pred[1], 0, h-1))
+					disc = np.zeros_like(band)
+					cv2.circle(disc, (px, py), int(search_radius_px), 255, -1)
+					mask = cv2.bitwise_and(band, disc)
+
+					r_phys_tmp = _expected_ball_radius_px(ball_depth_mm, self.data.intrinsics)
+					r_phys_tmp = float(np.clip(r_phys_tmp, 3.0, 80.0))
+					y_cut = max(0, int(prev_pos[1]) - int(r_phys_tmp))
+					up_gate = np.zeros_like(mask); up_gate[:y_cut, :] = 255
+					mask = cv2.bitwise_and(mask, up_gate)
+
+					# Show binary mask, then overlay the prediction circle in colour
+					vis = cv2.cvtColor(mask, cv2.COLOR_GRAY2BGR)
+
+					# choose ring radius (measured first, then calib, then default)
+					ring_r = (m.get("meas_r") or m.get("meas_radius_px") or
+							debug.get("calib_radius_px") or 20)
+
+					# Draw colourful ring (magenta) + small centre dot (white)
+					# cv2.circle(vis, (px, py), int(search_r_px), (200, 200, 200), 1, lineType=cv2.LINE_AA)  # optional: show search disc edge
+					cv2.circle(vis, (px, py), int(ring_r), (255, 0, 255), 2, lineType=cv2.LINE_AA)
+					# cv2.circle(vis, (px, py), 3, (255, 255, 255), -1, lineType=cv2.LINE_AA)
+
+					img = vis
 
 
 		j0 = 0 if self.accumulate_enabled else idx
@@ -1030,11 +1200,11 @@ class ReviewWizard(QtWidgets.QWidget):
 			p_ball_local = (p_ball - self.data.table_plane.p0) @ self.data.table_plane.R_w
 			if self.chk_track.isChecked():
 				self._center_camera_on(p_ball_local)
-			else:
-				self._center_camera_on([0,0,0])
+			# else:
+			# 	self._center_camera_on([0,0,0])
 		else: 
 			p_ball_local = None
-			self._center_camera_on([0,0,0])
+			# self._center_camera_on([0,0,0])
 		traj3d = self._ekf_traj_world(self.cur_idx, True)
 		if traj3d is not None: traj3d = self._cut_above_plane(traj3d)
 		self._push_hist((p_ball_local, r_m, is_meas), traj3d)

@@ -11,8 +11,9 @@ import pyrealsense2 as rs
 import pyqtgraph as pg
 import pyqtgraph.opengl as gl
 
-from Ball_Tracking.plane_math import _render_interest_region_from_cloud, colourise_depth, overlay_plane_and_roi_on_bgr_po
+from Ball_Tracking.plane_math import _render_interest_region_from_cloud, _roi_mask_points_world, colourise_depth, depth_px_to_world, overlay_plane_and_roi_on_bgr_po
 
+PINGPONG_RADIUS_MM = 20.0
 AXIS_COLORS = {
 	"x": QtGui.QColor(220,  0,  0),
 	"y": QtGui.QColor( 0, 200,  0),
@@ -626,8 +627,85 @@ def _roi_colouring(depth_u16, intrinsics, cloud, po, need_roi, roi_dict, scale, 
 	if depth_u16 is not None:
 		if need_roi == 'ROI': im = _render_interest_region_from_cloud(depth_u16, intrinsics, cloud, po, scale, roi_dict)
 		elif need_roi == 'Depth Band': im =_depth_greyscale_banded(depth_u16, scale, target_mm, tol_mm, band_mm)
+		elif need_roi == 'Blob': im = _viz_depth_mask_extreme(depth_u16, intrinsics, po, roi_dict, scale, band_mm)
 		else: im = colourise_depth(depth_u16, scale)
 	return im
+
+
+def _viz_depth_mask_extreme(depth_u16, intrinsics, po, roi_dict, scale, band_mm):
+
+		H, W = depth_u16.shape
+		depth_mm = depth_u16.astype(np.float32) * float(scale) * 1000.0
+
+		# 1) Depth band (exactly what the detector uses)
+		lo, hi = float(band_mm[0]), float(band_mm[1])
+		band = ((depth_mm > lo) & (depth_mm < hi)).astype(np.uint8) * 255
+		band = cv2.morphologyEx(band, cv2.MORPH_OPEN, np.ones((3,3), np.uint8))
+
+		# 2) Connected components for fast size filtering
+		num, labels, stats, centroids = cv2.connectedComponentsWithStats(band, connectivity=8)
+
+		# Output canvas (black background)
+		out = np.zeros((H, W, 3), np.uint8)
+
+		# Cheap accessors
+		def _r_phys(mm):
+			r = _expected_ball_radius_px(mm, intrinsics)
+			return None if (r is None or r <= 0) else float(r)
+
+		for lab in range(1, num):
+			x, y, w, h, area = stats[lab]
+			if area <= 0:
+				continue
+
+			comp_mask = (labels == lab)
+
+			# Mean depth is fast & stable enough for visual gating here
+			mean_depth = cv2.mean(depth_mm, comp_mask.astype(np.uint8))[0]
+			if not (lo <= mean_depth <= hi):
+				# Out-of-band (should be rare)
+				out[comp_mask] = (0, 0, 255)  # red
+				continue
+
+			r_phys = _r_phys(mean_depth)
+			if r_phys is None:
+				out[comp_mask] = (0, 0, 255)  # red
+				continue
+
+			diam = 2.0 * r_phys
+			max_extent = 2.0 * diam
+
+			# 2× diameter cap (kills hands/large table swathes)
+			if max(w, h) > max_extent:
+				out[comp_mask] = (0, 0, 255)  # red
+				continue
+
+			# ROI gate using centroid (cheap single check)
+			cx_f, cy_f = centroids[lab]
+			P_cam = depth_px_to_world(depth_u16, cx_f, cy_f, scale, intrinsics, k=1)
+			in_roi, _ = _roi_mask_points_world(P_cam, po, roi_dict)
+			if not np.any(in_roi):
+				out[comp_mask] = (0, 0, 255)  # red
+				continue
+
+			# Optionally tighten shape via contour circularity (keeps performance)
+			comp_u8 = comp_mask.astype(np.uint8) * 255
+			cnts, _ = cv2.findContours(comp_u8, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+			if not cnts:
+				out[comp_mask] = (0, 0, 255)  # red
+				continue
+			cnt = max(cnts, key=cv2.contourArea)
+			per = cv2.arcLength(cnt, True)
+			if per > 0:
+				circ = 4.0 * np.pi * cv2.contourArea(cnt) / (per * per)
+				if circ < 0.2:  # same floor you use elsewhere
+					out[comp_mask] = (0, 0, 255)  # red
+					continue
+
+			# If we got here, this blob would be accepted by size/ROI gates → GREEN
+			out[comp_mask] = (0, 255, 0)
+
+		return out
 
 def _map_px_for_display(k, x, y, w, h):
 	if k == 0:
@@ -681,3 +759,10 @@ def _depth_greyscale_banded(depth_u16, depth_scale, target_mm, tol_mm, band_mm):
 
 	return colour
 
+def _expected_ball_radius_px(depth_mm, intrinsics) -> float | None:
+		"""Ping-pong radius (mm) -> pixels at given depth (mm)."""
+		if intrinsics is None or not depth_mm or depth_mm <= 0:
+			return None
+		depth_m = float(depth_mm) / 1000.0
+		return (PINGPONG_RADIUS_MM / 1000.0) * float(intrinsics.fx) / depth_m
+	

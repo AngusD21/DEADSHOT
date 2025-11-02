@@ -490,7 +490,7 @@ class PlaneSetupWizard(QtWidgets.QWidget):
 			self.chk_roi_visible.toggled.connect(lambda v: (setattr(self, "roi_visible", bool(v)), self._update_plane_draw()))
 
 			# X extend with Mirror toggle
-			self.row_x, self.sld_x, self.spn_x, i2v_x, v2i_x, _ = make_full_slider_row("Extend X", -10.0, 10.0, 0.05, 
+			self.row_x, self.sld_x, self.spn_x, self.i2v_x, self.v2i_x, _ = make_full_slider_row("Extend X", -10.0, 10.0, 0.05, 
 																			  float(getattr(self, "roi_x_extend", 0.0)),  "x", "°")
 			self.chk_roi_mx = QtWidgets.QCheckBox("Mirror")
 			xwrap = QtWidgets.QWidget(); xh = QtWidgets.QHBoxLayout(xwrap); xh.setContentsMargins(0,0,0,0); xh.setSpacing(8)
@@ -498,7 +498,7 @@ class PlaneSetupWizard(QtWidgets.QWidget):
 			roi_layout.addWidget(xwrap)
 
 			# Z extend with Mirror toggle
-			self.row_z, self.sld_z, self.spn_z, i2v_z, v2i_z, _ = make_full_slider_row("Extend Z", -10.0, 10.0, 0.05, 
+			self.row_z, self.sld_z, self.spn_z, self.i2v_z, self.v2i_z, _ = make_full_slider_row("Extend Z", -10.0, 10.0, 0.05, 
 																			  float(getattr(self, "roi_z_extend", 0.0)), "z", "°")
 			self.chk_roi_mz = QtWidgets.QCheckBox("Mirror")
 			zwrap = QtWidgets.QWidget(); zh = QtWidgets.QHBoxLayout(zwrap); zh.setContentsMargins(0,0,0,0); zh.setSpacing(8)
@@ -516,14 +516,14 @@ class PlaneSetupWizard(QtWidgets.QWidget):
 			self.sp_roi_ymax.setButtonSymbols(QtWidgets.QAbstractSpinBox.NoButtons)
 
 			self.rs_y = RangeSlider(QtCore.Qt.Horizontal)
-			self.rs_y.setMinimum(0); self.rs_y.setMaximum(3000)  # map mm 0..5000
+			self.rs_y.setMinimum(0); self.rs_y.setMaximum(4000)  # map mm 0..5000
 			# init from current values (meters -> mm)
-			ymin0 = int(round(1000.0 * float(getattr(self, "roi_y_min", 0.0))))
-			ymax0 = int(round(1000.0 * float(getattr(self, "roi_y_max", 0.2))))
-			self.rs_y.setLowerValue(ymin0)
-			self.rs_y.setUpperValue(ymax0)
-			self.sp_roi_ymin.setValue(ymin0 / 1000.0)
-			self.sp_roi_ymax.setValue(ymax0 / 1000.0)
+			self.roi_y_min = 0.0
+			self.roi_y_max = 0.2
+			self.rs_y.setLowerValue(int(round(self.roi_y_min * 1000.0)))
+			self.rs_y.setUpperValue(int(round(self.roi_y_max * 1000.0)))
+			# self.sp_roi_ymin.setValue(self.roi_y_min)
+			# self.sp_roi_ymax.setValue(self.roi_y_max)
 
 			hh.addWidget(lab_h)
 			hh.addWidget(self.sp_roi_ymin)
@@ -569,50 +569,29 @@ class PlaneSetupWizard(QtWidgets.QWidget):
 				self.roi_y_max = float(max(self.sp_roi_ymin.value(), self.sp_roi_ymax.value()))
 				self._update_roi_preview()
 
-			# initial populate (if loaded earlier)
-			self.chk_roi_mx.setChecked(getattr(self, "roi_mirror_x", False))
-			self.chk_roi_mz.setChecked(getattr(self, "roi_mirror_z", False))
-			self.sp_roi_ymin.setValue(getattr(self, "roi_y_min", 0.0))
-			self.sp_roi_ymax.setValue(getattr(self, "roi_y_max", 0.2))
-
 			# wire events
 			self.sld_x.valueChanged.connect(lambda i: (
-				self.spn_x.blockSignals(True), self.spn_x.setValue(i2v_x(i)), self.spn_x.blockSignals(False),
+				self.spn_x.blockSignals(True), self.spn_x.setValue(self.i2v_x(i)), self.spn_x.blockSignals(False),
 				_apply_roi_from_ui()))
 			self.spn_x.valueChanged.connect(lambda v: (
-				self.sld_x.blockSignals(True), self.sld_x.setValue(v2i_x(v)), self.sld_x.blockSignals(False),
+				self.sld_x.blockSignals(True), self.sld_x.setValue(self.v2i_x(v)), self.sld_x.blockSignals(False),
 				_apply_roi_from_ui()))
 
 			self.sld_z.valueChanged.connect(lambda i: (
-				self.spn_z.blockSignals(True), self.spn_z.setValue(i2v_z(i)), self.spn_z.blockSignals(False),
+				self.spn_z.blockSignals(True), self.spn_z.setValue(self.i2v_z(i)), self.spn_z.blockSignals(False),
 				_apply_roi_from_ui()))
 			self.spn_z.valueChanged.connect(lambda v: (
-				self.sld_z.blockSignals(True), self.sld_z.setValue(v2i_z(v)), self.sld_z.blockSignals(False),
+				self.sld_z.blockSignals(True), self.sld_z.setValue(self.v2i_z(v)), self.sld_z.blockSignals(False),
 				_apply_roi_from_ui()))
 
 			self.sp_roi_ymin.valueChanged.connect(lambda _: _apply_roi_from_ui())
 			self.sp_roi_ymax.valueChanged.connect(lambda _: _apply_roi_from_ui())
 
-		# # Put a faint background logo behind everything; expanding events covers it
-		# if os.path.exists(WIZARD_W):
-		# 	self._bg_logo = BackgroundLogo(WIZARD_W, opacity=0.08, parent=panel)
-
-		# 	def _place_bg_logo_once():
-		# 		# scale to match the visible right-panel width (with a small margin)
-		# 		margin = 50
-		# 		target_w = max(80, panel.width() - 2*margin)  # avoid zero/silly values
-		# 		self._bg_logo.set_scaled_width(target_w)
-
-		# 		# bottom-center placement (fixed; no future resizing)
-		# 		pw, ph = panel.width(), panel.height()
-		# 		lw, lh = self._bg_logo.width(), self._bg_logo.height()
-		# 		x = (pw - lw) // 2
-		# 		y = ph//2 - lh + 140
-		# 		self._bg_logo.move(x, y)
-		# 		self._bg_logo.lower()
-		# 		self._bg_logo.show()
-
-		# 	QtCore.QTimer.singleShot(0, _place_bg_logo_once)
+			# initial populate (if loaded earlier)
+			self.chk_roi_mx.setChecked(getattr(self, "roi_mirror_x", False))
+			self.chk_roi_mz.setChecked(getattr(self, "roi_mirror_z", False))
+			# self.sp_roi_ymin.setValue(self.roi_y_min)
+			# self.sp_roi_ymax.setValue(self.roi_y_max)
 
 		# ---------- BOTTOM BUTTONS ----------
 		if 1:
@@ -829,8 +808,8 @@ class PlaneSetupWizard(QtWidgets.QWidget):
 				n  = np.asarray(self.plane.n,  float)
 				w  = float(self.pl_size_x)
 				l  = float(self.pl_size_z)
-				y0 = float(getattr(self, "roi_y_min", 0.0))
-				y1 = float(getattr(self, "roi_y_max", 0.2))
+				y0 = float(self.roi_y_min)
+				y1 = float(self.roi_y_max)
 
 				roiW = _roi_corners_world(p0, u, v, n, w, l, y0, y1, self.roi_mirror_x, self.roi_mirror_z, self.roi_x_extend, self.roi_z_extend)
 				uvn = _project_uvn(roiW, self._pl_R_base, self._pl_yaw, self._pl_pitch, self._pl_roll, self.flip_n, self._pl_off_local, self._pl_p0_base)
@@ -883,6 +862,7 @@ class PlaneSetupWizard(QtWidgets.QWidget):
 			# After applying, make sure the visuals update
 			self._update_box()
 			self._update_plane_draw()
+			self._update_roi_preview()
 		except Exception as e:
 			QtWidgets.QMessageBox.warning(self, "Load error", f"Could not load config:\n{e}")
 
@@ -902,18 +882,24 @@ class PlaneSetupWizard(QtWidgets.QWidget):
 		self.roi_mirror_x = bool(roi.get("mirror_x", False))
 		self.roi_mirror_z = bool(roi.get("mirror_z", False))
 		self.roi_y_min    = float(roi.get("y_min", 0.0))
-		self.roi_y_max    = float(roi.get("y_max", 0.2))
-		
+		self.roi_y_max    = float(roi.get("y_max", 0.3))
+
 		self.spn_x.blockSignals(True); self.spn_x.setValue(self.roi_x_extend); self.spn_x.blockSignals(False)
 		self.spn_z.blockSignals(True); self.spn_z.setValue(self.roi_z_extend); self.spn_z.blockSignals(False)
+		self.sld_x.blockSignals(True); self.sld_x.setValue(self.v2i_x(self.roi_x_extend)); self.sld_x.blockSignals(False)
+		self.sld_z.blockSignals(True); self.sld_z.setValue(self.v2i_z(self.roi_z_extend)); self.sld_z.blockSignals(False)
 		self.chk_roi_mx.setChecked(self.roi_mirror_x)
 		self.chk_roi_mz.setChecked(self.roi_mirror_z)
-		self.sp_roi_ymin.setValue(self.roi_y_min)
-		self.sp_roi_ymax.setValue(self.roi_y_max)
+		self.sp_roi_ymin.blockSignals(True); self.sp_roi_ymin.setValue(self.roi_y_min); self.sp_roi_ymin.blockSignals(False)
+		self.sp_roi_ymax.blockSignals(True); self.sp_roi_ymax.setValue(self.roi_y_max); self.sp_roi_ymax.blockSignals(False)
+
+		lo_mm = int(round(self.roi_y_min * 1000.0))
+		hi_mm = int(round(self.roi_y_max * 1000.0))
 		self.rs_y.blockSignals(True)
-		self.rs_y.setLowerValue(self.roi_y_min)
-		self.rs_y.setUpperValue(self.roi_y_max)
+		self.rs_y.setLowerValue(lo_mm)
+		self.rs_y.setUpperValue(hi_mm)
 		self.rs_y.blockSignals(False)
+		self._update_roi_preview()
 
 		cp = box.get("color_points")
 		if cp is not None:
@@ -1031,12 +1017,12 @@ class PlaneSetupWizard(QtWidgets.QWidget):
 			}
 		}
 
-		if self.flip_n: n_out = -self.plane.n
-		else: n_out = self.plane.n
+		# if self.flip_n: n_out = -self.plane.n
+		# else: n_out = self.plane.n
 		if self.plane is not None:
 			state["plane"] = {
 				"p0": self.plane.p0.tolist(),
-				"normal": n_out.tolist(),
+				"normal": self.plane.n.tolist(),
 				"u": self.plane.u.tolist(),
 				"v": self.plane.v.tolist(),
 				"width_m": float(self.pl_size_x),
@@ -1326,47 +1312,6 @@ class PlaneSetupWizard(QtWidgets.QWidget):
 			self.mapToGlobal(QtCore.QPoint(0,0)),
 			f"Plane RMS: {rms*1000:.1f} mm on {pts.shape[0]} pts"
 		)
-	# def _fit_table_plane(self):
-	# 	"""Fit a plane from points inside the ROI box; seed base pose & zero local adjustments."""
-	# 	xyz = self.worker.get_point_cloud_snapshot()
-	# 	if xyz is None or xyz.shape[0] < 200:
-	# 		QtWidgets.QMessageBox.information(self, "Plane Fit", "Not enough points.")
-	# 		return
-
-	# 	# ROI mask using the current box
-	# 	c = np.array([self.cx.value(), self.cy.value(), self.cz.value()], float)
-	# 	e = np.array([self.ex.value(), self.ey.value(), self.ez.value()], float)
-	# 	Rb = _R_yxz(self.yaw.value(), self.pitch.value(), self.roll.value())
-	# 	Xloc = (xyz - c) @ Rb
-	# 	inside = (np.abs(Xloc[:,0]) <= e[0]) & (np.abs(Xloc[:,1]) <= e[1]) & (np.abs(Xloc[:,2]) <= e[2])
-	# 	pts = xyz[inside]
-	# 	if pts.shape[0] < 200:
-	# 		QtWidgets.QMessageBox.information(self, "Plane Fit", "Not enough points inside ROI.")
-	# 		return
-
-	# 	# Fit plane (normal up-ish)
-	# 	n, d, c_patch, rms = _fit_plane_svd(pts)
-
-	# 	# Pick an in-plane axis u by PCA (stable heading), get v = u × n
-	# 	h = (pts - c_patch) @ n
-	# 	proj = pts - np.outer(h, n)
-	# 	U, S, Vt = np.linalg.svd(proj - proj.mean(axis=0, keepdims=True), full_matrices=False)
-	# 	u = Vt[0]; u = u - (u @ n)*n; u = u / np.linalg.norm(u)
-	# 	v = np.cross(u, n); v = v/np.linalg.norm(v)
-	# 	R = np.column_stack([u, n, v])
-
-	# 	# Seed base pose and zero local offsets/rotations
-	# 	self._pl_R_base = R
-	# 	self._pl_p0_base = c_patch
-	# 	self._pl_off_local[:] = 0.0
-	# 	self._pl_yaw = 0.0; self._pl_pitch = 0.0; self._pl_roll = 0.0
-
-	# 	# Create/refresh the TablePlane and draw
-	# 	self.plane = TablePlane(n=n, p0=c_patch, u=u, v=v, width_m=self.pl_size_x, length_m=self.pl_size_z)
-	# 	self._update_plane_from_ui()
-
-	# 	QtWidgets.QToolTip.showText(self.mapToGlobal(QtCore.QPoint(0,0)),
-	# 								f"Plane RMS: {rms*1000:.1f} mm on {pts.shape[0]} pts")
 
 	def _global_axis_origin(self):
 		"""Axis anchored at the table's physical center: base p0 + (dx*u + dz*v), ignoring local Y offset."""
