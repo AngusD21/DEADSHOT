@@ -24,7 +24,6 @@ from Ball_Tracking.plane_math import (
 	TablePlane,
 	roi_mask_points_world,
 )
-from Ball_Tracking.predictor_testing import PredictorTestTab
 from Ball_Tracking.ekf import KalmanFilter3D, EKF3DDrag, BallisticLSQ
 from Ball_Tracking.predictor_testing import integrate_predictor_test_with_wizard
 
@@ -372,11 +371,8 @@ class ReviewWizard(QtWidgets.QWidget):
 		# --- Predictor Test Panel Integration ---
 		try:
 			QtCore.QTimer.singleShot(100, lambda: integrate_predictor_test_with_wizard(self))
-			self.predictor_test_tab = PredictorTestTab(self)
-			self.tabs.addTab(self.predictor_test_tab, "Predictor Test")
-		except ImportError as e:
-			print(f"Could not load Predictor Test tab: {e}")
-			self.predictor_test_tab = None
+		except Exception as e:
+			print(f"Could not load Predictor Test panel: {e}")
 
 		# --- onion-skin pools for traj history (2D) ---
 		self._traj2d_uv = []
@@ -505,8 +501,11 @@ class ReviewWizard(QtWidgets.QWidget):
 		self._auto_load_latest_capture()
 
 	def _on_tab_changed(self, idx: int):
-		if idx == 5 and hasattr(self, 'predictor_panel'):  # UV tab
-			self.context_stack.setCurrentIndex(1)  # Predictor test panel
+		# Switch right panel context based on tab
+		# If Predictor Test tab is active, show predictor controls
+		tab_widget = self.tabs.widget(idx)
+		if hasattr(self, 'predictor_test_tab') and tab_widget is self.predictor_test_tab:
+			self.context_stack.setCurrentIndex(1)  # Predictor test controls
 		else:
 			self.context_stack.setCurrentIndex(0)  # Display options
 			
