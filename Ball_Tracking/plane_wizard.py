@@ -1741,3 +1741,15 @@ class PlaneSetupWizard(QtWidgets.QWidget):
 			self.camLabel.setImage(bgr_np_to_qimage(c_bgr))
 #=================================================================
 
+def _depth_to_points_decimate(depth_u16, intr, depth_scale, decimate=None):
+	H, W = depth_u16.shape
+	ys, xs = np.indices((H, W))
+	Z = depth_u16.astype(np.float32) * float(depth_scale)
+	valid = Z > 1e-6
+	X = (xs - intr.cx) * Z / intr.fx
+	Y = (ys - intr.cy) * Z / intr.fy
+	P = np.stack([X, Y, Z], axis=-1).reshape(-1, 3)
+	out = P[valid.reshape(-1)]
+	if decimate:
+		out = out[::decimate]
+	return out

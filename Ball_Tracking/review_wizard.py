@@ -25,6 +25,7 @@ from Ball_Tracking.plane_math import (
 	roi_mask_points_world,
 )
 from Ball_Tracking.ekf import KalmanFilter3D, EKF3DDrag, BallisticLSQ
+from Ball_Tracking.plane_wizard import _depth_to_points_decimate
 from Ball_Tracking.predictor_testing import integrate_predictor_test_with_wizard
 
 PLANE_W = "Assets/PLANE_W.png"
@@ -68,23 +69,7 @@ class Intrinsics:
 			return Intrinsics(float(K[0,0]), float(K[1,1]), float(K[0,2]), float(K[1,2]))
 		return None
 
-# Depth u16 (meters = depth_u16 * depth_scale)
-
-def _depth_to_points(depth_u16: np.ndarray, intr: Intrinsics, depth_scale: float, decimate=None) -> np.ndarray:
-	H, W = depth_u16.shape
-	ys, xs = np.indices((H, W))
-	Z = depth_u16.astype(np.float32) * float(depth_scale)
-	valid = Z > 1e-6
-	X = (xs - intr.cx) * Z / intr.fx
-	Y = (ys - intr.cy) * Z / intr.fy
-	P = np.stack([X, Y, Z], axis=-1).reshape(-1, 3)
-	out = P[valid.reshape(-1)]
-	if decimate:
-		out = out[::decimate]
-	return out
-
 # ------------------------- Review data model ------------------------
-
 class ReviewData:
 	"""Container for one captured session."""
 	def __init__(self):
@@ -724,7 +709,7 @@ class ReviewWizard(QtWidgets.QWidget):
 		dirs.sort(key=_ctime, reverse=True)
 
 		for d in dirs:
-			if d.name.lower().startswith("session"):
+			if d.name.lower().startswith("awesome"):
 				return d
 
 		return None
@@ -798,53 +783,20 @@ class ReviewWizard(QtWidgets.QWidget):
 			return
 		return super().keyPressEvent(e)
 
-	# ---------------- Overlays (Video) ----------------
-	def _trajectory_pixels_for_frame(self, idx: int) -> Optional[np.ndarray]:
-		"""
-		Returns Nx2 int pixel coords for the EKF-predicted path for frame idx.
-		Accepts:
-		- 'trajectory_px' as Nx2 (already pixels)  -> used directly
-		- 'trajectory_px' as Nx3 (3D points)      -> projected via intrinsics
-		"""
-		m = self._meta_at(idx) or {}
-		traj = m.get("trajectory_px") or m.get("predicted_path_px")
-		if not isinstance(traj, (list, tuple)) or not traj:
-			return None
+#-------------------- Visuals ------------------
+	def render_current(self):
+		if self.data.depth_frames is not None:
+			depth_u16 = self.data.depth_frames[self.cur_idx]
 
-		arr = np.asarray(traj, dtype=float)
-		H, W = (self.data.depth_frames[idx].shape if self.data.depth_frames is not None else (480, 640))
+			tab = self.tabs.currentIndex()
+			if tab == 0:
+				self._render_video_with_overlays(depth_u16, self.cur_idx)
+			elif tab == 1:
+				pts = self._redraw_3d_from_depth(self.cur_idx)
+			else:
+				self._redraw_projected_from_depth(self.cur_idx)
 
-		# Already pixel coordinates?
-		if arr.ndim == 2 and arr.shape[1] == 2:
-			uv = arr
-		# 3D -> project to pixels (assumes world==camera for review, same as plane corners)
-		elif arr.ndim == 2 and arr.shape[1] == 3 and (self.data.intrinsics is not None):
-			uv = project_points_px(arr, self.data.intrinsics)
-		else:
-			return None
-
-		return _clip_poly_to_image(uv, W, H)
-
-	def _make_base_image(self, idx: int) -> np.ndarray:
-		if self.data.depth_frames is None:
-			return np.zeros((480,640,3), np.uint8)
-		depth_u16 = self.data.depth_frames[idx]
-		mode = self.cmb_colour.currentText()
-		if mode in ["Ball Points", "Region"]:
-			d = depth_u16.astype(np.float32) * float(self.data.depth_scale or 1e-3)
-			g = np.zeros_like(d, np.float32)
-			if np.any(d > 0):
-				v = d[d>0]
-				lo, hi = np.percentile(v, [2, 98])
-				rng = max(1e-6, hi - lo)
-				g[d>0] = np.clip((d[d>0]-lo)/rng, 0, 1)
-			g8 = (g*255).astype(np.uint8)
-			output = cv2.cvtColor(g8, cv2.COLOR_GRAY2BGR)
-		else:
-			# Depth / Region both start from coloured depth
-			output = colourise_depth(depth_u16, float(self.data.depth_scale or 1e-3))
-		return output
-
+# ------------------- Video ---------------------
 	def _render_video_with_overlays(self, frame_bgr: np.ndarray, idx: int):
 		# base is always greyscale; we add mode-specific tints
 		img = self._make_base_image(idx)
@@ -867,7 +819,7 @@ class ReviewWizard(QtWidgets.QWidget):
 			depth = self.data.depth_frames[idx]
 			intr  = self.data.intrinsics
 			scale = float(self.data.depth_scale or 0.001)
-			P = _depth_to_points(depth, intr, scale, decimate=None)
+			P = _depth_to_points_decimate(depth, intr, scale, decimate=None)
 			inside_full, _ = _roi_mask_points_world(P, self.data.table_plane, self.data._roi)
 			# img[inside_full,:3] = [0.2, 1.0, 0.2]
 			pts_in = P[inside_full]
@@ -891,7 +843,7 @@ class ReviewWizard(QtWidgets.QWidget):
 			depth = self.data.depth_frames[idx]
 			intr  = self.data.intrinsics
 			scale = float(self.data.depth_scale or 0.001)
-			P = _depth_to_points(depth, intr, scale, decimate=None)  # full res for tight mask
+			P = _depth_to_points_decimate(depth, intr, scale, decimate=None)  # full res for tight mask
 
 			# Map points to pixel index so we can recolour the image
 			H, W = depth.shape
@@ -1073,7 +1025,54 @@ class ReviewWizard(QtWidgets.QWidget):
 		self.lbl_video.setPixmap(QtGui.QPixmap.fromImage(qimg).scaled(
 			self.lbl_video.width(), self.lbl_video.height(),
 			QtCore.Qt.KeepAspectRatio, QtCore.Qt.SmoothTransformation))
-	
+
+	def _trajectory_pixels_for_frame(self, idx: int) -> Optional[np.ndarray]:
+		"""
+		Returns Nx2 int pixel coords for the EKF-predicted path for frame idx.
+		Accepts:
+		- 'trajectory_px' as Nx2 (already pixels)  -> used directly
+		- 'trajectory_px' as Nx3 (3D points)      -> projected via intrinsics
+		"""
+		m = self._meta_at(idx) or {}
+		traj = m.get("trajectory_px") or m.get("predicted_path_px")
+		if not isinstance(traj, (list, tuple)) or not traj:
+			return None
+
+		arr = np.asarray(traj, dtype=float)
+		H, W = (self.data.depth_frames[idx].shape if self.data.depth_frames is not None else (480, 640))
+
+		# Already pixel coordinates?
+		if arr.ndim == 2 and arr.shape[1] == 2:
+			uv = arr
+		# 3D -> project to pixels (assumes world==camera for review, same as plane corners)
+		elif arr.ndim == 2 and arr.shape[1] == 3 and (self.data.intrinsics is not None):
+			uv = project_points_px(arr, self.data.intrinsics)
+		else:
+			return None
+
+		return _clip_poly_to_image(uv, W, H)
+
+	def _make_base_image(self, idx: int) -> np.ndarray:
+		if self.data.depth_frames is None:
+			return np.zeros((480,640,3), np.uint8)
+		depth_u16 = self.data.depth_frames[idx]
+		mode = self.cmb_colour.currentText()
+		if mode in ["Ball Points", "Region"]:
+			d = depth_u16.astype(np.float32) * float(self.data.depth_scale or 1e-3)
+			g = np.zeros_like(d, np.float32)
+			if np.any(d > 0):
+				v = d[d>0]
+				lo, hi = np.percentile(v, [2, 98])
+				rng = max(1e-6, hi - lo)
+				g[d>0] = np.clip((d[d>0]-lo)/rng, 0, 1)
+			g8 = (g*255).astype(np.uint8)
+			output = cv2.cvtColor(g8, cv2.COLOR_GRAY2BGR)
+		else:
+			# Depth / Region both start from coloured depth
+			output = colourise_depth(depth_u16, float(self.data.depth_scale or 1e-3))
+		return output
+
+#-------------------- Projection ----------------------
 	def _redraw_projected_from_depth(self, idx: int):
 		depth_ok = self.data.depth_frames is not None and 0 <= idx < self.data.depth_frames.shape[0]
 		intr = self.data.intrinsics or Intrinsics(fx=600.0, fy=600.0, cx=320.0, cy=240.0)
@@ -1093,7 +1092,7 @@ class ReviewWizard(QtWidgets.QWidget):
 			return None
 
 		depth_u16 = self.data.depth_frames[idx]
-		P = _depth_to_points(depth_u16, intr, scale, 3)
+		P = _depth_to_points_decimate(depth_u16, intr, scale, 3)
 
 		# U, N, V = P[:,0], P[:,1], P[:,2]
 
@@ -1112,7 +1111,7 @@ class ReviewWizard(QtWidgets.QWidget):
 		brushes = None
 
 		if pl is not None and P_w is not None and P_w.size:
-			R = self._plane_R()
+			R = pl.R_w
 			D = P_w - pl.p0[None, :]
 			UVN = D @ R
 			U, N, V = UVN[:, 0], UVN[:, 1], UVN[:, 2]
@@ -1181,7 +1180,7 @@ class ReviewWizard(QtWidgets.QWidget):
 			# 4 rectangle corners in world for the plane frame (like Plane Wizard)
 			pc = _plane_corners_world(pl, getattr(pl, 'width_m', 1.5), getattr(pl, 'length_m', 2.7))
 			if pc is not None:
-				UVN_plane = (pc - pl.p0[None, :]) @ self._plane_R()
+				UVN_plane = (pc - pl.p0[None, :]) @ pl.R_w
 				Uc, Nc, Vc = UVN_plane[:, 0], UVN_plane[:, 1], UVN_plane[:, 2]
 				UVx = np.r_[Uc, Uc[:1]]; UVy = np.r_[Vc, Vc[:1]]
 				UNx = np.r_[Uc, Uc[:1]]; UNy = np.r_[Nc, Nc[:1]]
@@ -1203,7 +1202,7 @@ class ReviewWizard(QtWidgets.QWidget):
 									bool(self.data._roi.get("mirror_z", False)),
 									float(self.data._roi.get("x_extend", 0.0)),
 									float(self.data._roi.get("z_extend", 0.0)))
-			uvn = (roiW - pl.p0[None, :]) @ self._plane_R()
+			uvn = (roiW - pl.p0[None, :]) @ pl.R_w
 			UVx, UVy = _roi_square_uv_poly(uvn)   # same “square in UV” as Plane Wizard
 			self.uv_roi.setData(UVx, UVy)
 
@@ -1226,7 +1225,7 @@ class ReviewWizard(QtWidgets.QWidget):
 		traj3d = self._ekf_traj_world(idx, True)
 		if traj3d is not None and traj3d.size:
 			traj3d = self._cut_above_plane(traj3d)
-			UVN = self._proj_uvn(traj3d) if pl is not None else None
+			UVN = (traj3d - pl.p0[None, :]) @ pl.R_w
 			if UVN is not None and len(UVN) >= 2:
 				U, N, V = UVN[:,0], UVN[:,1], UVN[:,2]
 				self.curve_uv.setData(V, U)  # top-down: x=V, y=U
@@ -1246,15 +1245,11 @@ class ReviewWizard(QtWidgets.QWidget):
 				t = i / max(1, K-1)
 				alpha = 0.15 + 0.55*(1.0 - t)  # same fade logic
 				pen = pg.mkPen(0, 255, 255, int(alpha*255), width=1)
-				if pts is None or len(pts) < 2:
-					self._traj2d_uv[i].setData([], []); self._traj2d_un[i].setData([], []); self._traj2d_vn[i].setData([], [])
-					continue
+
 				pts_cut = self._cut_above_plane(pts)
-				UVN_h = self._proj_uvn(pts_cut) if pl is not None else None
-				if UVN_h is None or len(UVN_h) < 2:
-					self._traj2d_uv[i].setData([], []); self._traj2d_un[i].setData([], []); self._traj2d_vn[i].setData([], [])
-					continue
-				Uh, Nh, Vh = -UVN_h[:,0], -UVN_h[:,1], -UVN_h[:,2]
+				
+				UVN_h = (pts_cut - pl.p0[None, :]) @ pl.R_w
+				Uh, Nh, Vh = UVN_h[:,0], UVN_h[:,1], UVN_h[:,2]
 				for item in (self._traj2d_uv[i], self._traj2d_un[i], self._traj2d_vn[i]):
 					item.setPen(pen)
 				self._traj2d_uv[i].setData(Uh, Vh)
@@ -1266,7 +1261,7 @@ class ReviewWizard(QtWidgets.QWidget):
 		# (C) Ball circle (current) → 2D circles in each pane
 		p_ball, r_m, is_meas = self._ball_state_world(idx)
 		if p_ball is not None and np.isfinite(r_m) and r_m > 0 and pl is not None:
-			UVN_b = self._proj_uvn(np.asarray([p_ball], float))
+			UVN_b = (np.asarray([p_ball], float) - pl.p0[None, :]) @ pl.R_w
 			if UVN_b is not None and len(UVN_b) == 1:
 				u0, n0, v0 = float(UVN_b[0,0]), float(UVN_b[0,1]), float(UVN_b[0,2])
 				# orthographic projection of a sphere onto plane is a circle of radius r_m in UV
@@ -1287,7 +1282,7 @@ class ReviewWizard(QtWidgets.QWidget):
 		# Optional: center the UV/UN/VN views when tracking centers the 3D camera
 		if self.chk_track.isChecked() and p_ball is not None and pl is not None:
 			# soft-focus the viewboxes around the ball (no zoom change)
-			UVN_b = self._proj_uvn(np.asarray([p_ball], float))
+			UVN_b = (np.asarray([p_ball], float) - pl.p0[None, :]) @ pl.R_w
 			if UVN_b is not None and len(UVN_b) == 1:
 				u0, n0, v0 = float(UVN_b[0,0]), float(UVN_b[0,1]), float(UVN_b[0,2])
 				for vb, x, y in ((self.plot_uv, v0, u0), (self.plot_un, n0, u0), (self.plot_vn, n0, v0)):
@@ -1299,7 +1294,7 @@ class ReviewWizard(QtWidgets.QWidget):
 					except Exception:
 						pass
 
-
+#-------------------- 3D ----------------------
 	def _redraw_3d_from_depth(self, idx: int):
 		# Fallbacks instead of bailing
 		depth_ok = self.data.depth_frames is not None and 0 <= idx < self.data.depth_frames.shape[0]
@@ -1320,7 +1315,7 @@ class ReviewWizard(QtWidgets.QWidget):
 			return None
 
 		depth_u16 = self.data.depth_frames[idx]
-		P_w = _depth_to_points(depth_u16, intr, scale, 2)
+		P_w = _depth_to_points_decimate(depth_u16, intr, scale, 2)
 		if P_w is None or P_w.size == 0:
 			self.gl_cloud.setData(pos=np.zeros((0,3)))
 			self.gl_path.setData(pos=np.zeros((0,3)))
@@ -1436,25 +1431,6 @@ class ReviewWizard(QtWidgets.QWidget):
 		except Exception:
 			pass
 
-	# ---------------- 3D & Projected ----------------
-	def render_current(self):
-		if self.data.depth_frames is not None:
-			depth_u16 = self.data.depth_frames[self.cur_idx]
-
-			tab = self.tabs.currentIndex()
-			if tab == 0:
-				self._render_video_with_overlays(depth_u16, self.cur_idx)
-			elif tab == 1:
-				pts = self._redraw_3d_from_depth(self.cur_idx)
-			else:
-				self._redraw_projected_from_depth(self.cur_idx)
-
-	def _plane_R(self) -> np.ndarray:
-		# Build [u n v] from plane
-		pl = self.data.table_plane
-		if pl is None:
-			return np.eye(3)
-		return np.column_stack([pl.u, pl.n, pl.v])
 
 	# ---------------- Utilities ----------------
 	def _meta_at(self, idx: int) -> Optional[Dict]:
@@ -1598,24 +1574,6 @@ class ReviewWizard(QtWidgets.QWidget):
 			return np.zeros((0,3), float)
 		keep = P[:,1] >= 0.0
 		return P[keep]
-	
-	def _plane_R_local(self):
-		pl = self.data.table_plane
-		if pl is None: 
-			return np.eye(3, dtype=float)
-		# Use the same basis as 3D: rows are [U, N, V]
-		if hasattr(pl, "R_w"):
-			return pl.R_w
-		u = np.asarray(pl.u, float); n = np.asarray(pl.n, float); v = np.asarray(pl.v, float)
-		return np.stack([u, n, v], axis=0)
-
-	def _proj_uvn(self, P_world: np.ndarray) -> np.ndarray:
-		"""World 3D points -> local [U,N,V] coords (same as 3D)."""
-		pl = self.data.table_plane
-		if pl is None or P_world is None or len(P_world) == 0:
-			return None
-		R = self._plane_R_local()
-		return (np.asarray(P_world, float) - np.asarray(pl.p0, float).reshape(1,3)) @ R  # (N,3)
 
 	def _circle_poly(self, cx: float, cy: float, r: float, k: int = 64):
 		"""Return closed polyline (x[], y[]) approximating a circle."""

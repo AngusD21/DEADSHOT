@@ -1,6 +1,7 @@
 """
 Predictor Testing Tab for Review Wizard
 Full tab with plots on left, controls embedded in right panel via context stack.
+FIXED: Proper initialization, time stepping, and UV projection.
 """
 
 import numpy as np
@@ -8,6 +9,9 @@ from PyQt5 import QtCore, QtGui, QtWidgets
 import pyqtgraph as pg
 from datetime import datetime
 from collections import defaultdict
+from Ball_Tracking.ekf import KalmanFilter3D, EKF3DDrag, BallisticLSQ
+from Ball_Tracking.graphics_objects import _mask_radius_from_plane_center
+from Ball_Tracking.plane_wizard import _depth_to_points_decimate
 
 # Predictor configuration
 PREDICTOR_CONFIGS = {
@@ -17,12 +21,12 @@ PREDICTOR_CONFIGS = {
 		'enabled': True
 	},
 	'KF': {
-		'name': 'Kalman Filter (Linear)',
+		'name': 'Kalman Filter (No Drag)',
 		'color': (0, 255, 0),  # Green
 		'enabled': True
 	},
 	'KF-Drag': {
-		'name': 'Kalman Filter (Drag)',
+		'name': 'Kalman Filter (Linear Drag)',
 		'color': (0, 0, 255),  # Blue
 		'enabled': True
 	},
@@ -34,7 +38,6 @@ PREDICTOR_CONFIGS = {
 }
 
 # EKF/KF tuning parameters (matching DEADSHOT.py)
-EKF_DT = 1/90.0
 Q_POS = 1e-4
 Q_VEL = 3e-2
 R_XYZ = (3e-4, 3e-4, 1.0e-3)
@@ -50,7 +53,7 @@ class PredictorTestTab(QtWidgets.QWidget):
 		
 		# Test state
 		self.is_running = False
-		self.true_intercept = None  # User-set true interception point [x, y, z]
+		self.true_intercept = None  # User-set true interception point [u, v] in plane coordinates
 		self.test_results = defaultdict(list)  # predictor_name -> [(iteration, point, distance)]
 		self.predictors = {}  # predictor_name -> predictor_instance
 		
@@ -62,16 +65,19 @@ class PredictorTestTab(QtWidgets.QWidget):
 		layout = QtWidgets.QVBoxLayout(self)
 		layout.setContentsMargins(0, 0, 0, 0)
 		
-		# XZ Plane heatmap
-		heatmap_group = QtWidgets.QGroupBox("XZ Plane - Interception Points")
+		# UV Plane heatmap (top-down view in plane coordinates)
+		heatmap_group = QtWidgets.QGroupBox("UV Plane - Interception Points (Top-Down)")
 		heatmap_layout = QtWidgets.QVBoxLayout(heatmap_group)
 		
 		self.plane_plot = pg.PlotWidget()
 		self.plane_plot.setAspectLocked(True)
-		self.plane_plot.setLabel('bottom', 'X (m)')
-		self.plane_plot.setLabel('left', 'Z (m)')
+		self.plane_plot.setLabel('bottom', 'U (m)')
+		self.plane_plot.setLabel('left', 'V (m)')
 		self.plane_plot.setTitle('Double-click to set true interception point')
 		self.plane_plot.showGrid(x=True, y=True, alpha=0.3)
+
+		self.sp_uv = pg.ScatterPlotItem(size=3, pxMode=True)
+		self.plane_plot.addItem(self.sp_uv)
 		
 		# Enable mouse interaction
 		self.plane_plot.scene().sigMouseClicked.connect(self._on_plane_clicked)
@@ -149,38 +155,69 @@ class PredictorTestTab(QtWidgets.QWidget):
 		if self.wizard and self.wizard.data:
 			self._draw_current_ball()
 	
+	def _world_to_uv(self, p_world):
+		"""Convert world coordinates to UV (plane-local) coordinates."""
+		if not self.wizard or not self.wizard.data or not self.wizard.data.table_plane:
+			return None
+		
+		plane = self.wizard.data.table_plane
+		p0 = np.array(plane.p0)
+		
+		# Get rotation matrix (rows are u, n, v)
+		if hasattr(plane, 'R_w'):
+			R = plane.R_w  # Already have it
+		else:
+			u = np.array(plane.u)
+			n = np.array(plane.n)
+			v = np.array(plane.v)
+			R = np.stack([u, n, v], axis=0)  # Rows are [u, n, v]
+		
+		# Transform to local coordinates
+		p_local = R @ (p_world - p0)
+		
+		# Return [u, v] (ignore n which is height above plane)
+		return np.array([p_local[0], p_local[2]])
+	
+	def _uv_to_world(self, u, v):
+		"""Convert UV (plane-local) coordinates to world coordinates."""
+		if not self.wizard or not self.wizard.data or not self.wizard.data.table_plane:
+			return None
+		
+		plane = self.wizard.data.table_plane
+		p0 = np.array(plane.p0)
+		
+		# Get rotation matrix
+		if hasattr(plane, 'R_w'):
+			R = plane.R_w
+		else:
+			u_vec = np.array(plane.u)
+			n_vec = np.array(plane.n)
+			v_vec = np.array(plane.v)
+			R = np.stack([u_vec, n_vec, v_vec], axis=0)
+		
+		# Create point in local coordinates [u, 0, v]
+		p_local = np.array([u, 0, v])
+		
+		# Transform to world coordinates
+		p_world = R.T @ p_local + p0
+		
+		return p_world
+	
 	def _draw_plane_boundary(self):
-		"""Draw the table plane boundary on XZ plot."""
+		"""Draw the table plane boundary on UV plot (centered at 0,0)."""
 		if not self.wizard or not self.wizard.data or not self.wizard.data.table_plane:
 			return
 		
 		plane = self.wizard.data.table_plane
 		
-		# Get plane corners in world coordinates
+		# Get plane dimensions
 		if hasattr(plane, 'width_m') and hasattr(plane, 'length_m'):
 			w = plane.width_m
 			l = plane.length_m
 			
-			# Create rectangle in local coordinates
-			corners_local = np.array([
-				[-w/2, 0, -l/2],
-				[w/2, 0, -l/2],
-				[w/2, 0, l/2],
-				[-w/2, 0, l/2],
-				[-w/2, 0, -l/2]  # Close the loop
-			])
-			
-			# Transform to world coordinates
-			R = np.eye(3)
-			if hasattr(plane, 'R_w'):
-				R = plane.R_w.T
-			elif hasattr(plane, 'u') and hasattr(plane, 'v') and hasattr(plane, 'n'):
-				u = np.array(plane.u)
-				v = np.array(plane.v)
-				n = np.array(plane.n)
-				R = np.column_stack([u, n, v])
-			
-			corners_world = corners_local @ R + plane.p0
+			# Create rectangle in UV coordinates (centered at 0,0)
+			u_coords = np.array([-w/2, w/2, w/2, -w/2, -w/2])
+			v_coords = np.array([-l/2, -l/2, l/2, l/2, -l/2])
 			
 			# Update or create plane boundary
 			if not hasattr(self, 'plane_boundary'):
@@ -188,10 +225,10 @@ class PredictorTestTab(QtWidgets.QWidget):
 					pen=pg.mkPen('w', width=2, style=QtCore.Qt.DashLine)
 				)
 			
-			self.plane_boundary.setData(corners_world[:, 0], corners_world[:, 2])
+			self.plane_boundary.setData(u_coords, v_coords)
 	
 	def _draw_current_ball(self):
-		"""Draw the current ball position on XZ plot."""
+		"""Draw the current ball position on UV plot."""
 		if not hasattr(self.wizard, 'cur_idx'):
 			return
 		
@@ -199,12 +236,13 @@ class PredictorTestTab(QtWidgets.QWidget):
 		if idx < 0 or idx >= len(self.wizard.data.meta):
 			return
 		
+		meta = self.wizard.data.meta[idx]
+
 		# Get ball state
 		if hasattr(self.wizard, '_ball_state_world'):
 			p_world, r_m, is_meas = self.wizard._ball_state_world(idx)
 		else:
 			# Fallback to meas_xyz
-			meta = self.wizard.data.meta[idx]
 			meas_xyz = meta.get('meas_xyz')
 			if meas_xyz:
 				p_world = np.array(meas_xyz)
@@ -219,42 +257,84 @@ class PredictorTestTab(QtWidgets.QWidget):
 				self.current_ball_marker.clear()
 			return
 		
+		# Convert to UV coordinates
+		uv = self._world_to_uv(p_world)
+		if uv is None:
+			return
+		
 		# Create or update ball marker
 		if not hasattr(self, 'current_ball_marker'):
 			self.current_ball_marker = pg.ScatterPlotItem(
 				size=12,
-				pen=pg.mkPen('y', width=2),
-				brush=pg.mkBrush(255, 255, 0, 150),
+				pen=pg.mkPen('y', width=0),
+				brush=pg.mkBrush(255, 255, 255, 150),
 				symbol='o'
 			)
 			self.plane_plot.addItem(self.current_ball_marker)
 		
-		# Project to XZ plane
-		x, y, z = p_world
-		self.current_ball_marker.setData([x], [z])
+		self.current_ball_marker.setData([uv[0]], [uv[1]])
+
+		depth_u16 = self.wizard.data.depth_frames[idx]
+		intr  = self.wizard.data.intrinsics
+		scale = float(self.wizard.data.depth_scale or 0.001)
+		P = _depth_to_points_decimate(depth_u16, intr, scale, 3)
+
+		pl = self.wizard.data.table_plane
+		m8 = _mask_radius_from_plane_center(pl.p0, P, 2)
+		P_w = P[m8]
+		brushes = None
+
+		if pl is not None and P_w is not None and P_w.size:
+			D = P_w - pl.p0[None, :]
+			UVN = D @ pl.R_w
+			U, N, V = UVN[:, 0], UVN[:, 1], UVN[:, 2]
+
+			rgba = np.ones((UVN.shape[0], 4), float)  # [0..1]
+
+			z = P_w[:, 1].astype(np.float32)
+			z0, z1 = np.percentile(z, [2.0, 98.0])
+			z = np.clip((z - z0) / max(1e-6, (z1 - z0)), 0.0, 1.0)
+			rgba[:, 0] = z
+			rgba[:, 1] = 1.0 - np.abs(z - 0.5) * 2.0
+			rgba[:, 2] = 1.0 - z
+			rgba[:, 3] = 0.3 + 0.5*z
+
+			# Quantize → pg brushes (same pattern you use in Plane Wizard)
+			rgb255 = np.clip((rgba[:, :3] * 255.0), 0, 255).astype(np.uint8)
+			a255   = np.clip((rgba[:, 3] * 255.0), 0, 255).astype(np.uint8)
+			uniq = {}
+			brushes = []
+			for (r, g, b, a) in np.c_[rgb255, a255]:
+				key = (int(r)//32, int(g)//32, int(b)//32, int(a)//64)
+				if key not in uniq:
+					uniq[key] = pg.mkBrush(int(r), int(g), int(b), int(a))
+				brushes.append(uniq[key])
+
+			self.sp_uv.setData(U, V, brush=brushes, pen=None, size=3)
+			self.plane_plot.disableAutoRange(pg.ViewBox.XYAxes)
+		else:
+			for it in (self.sp_uv):
+				it.setData([], [])
 	
 	def _on_plane_clicked(self, event):
 		"""Handle double-click on plane plot to set true intercept."""
 		if event.double():
-			# Get click position in data coordinates
+			# Get click position in data coordinates (UV)
 			pos = self.plane_plot.plotItem.vb.mapSceneToView(event.scenePos())
-			x, z = pos.x(), pos.y()
+			u, v = pos.x(), pos.y()
 			
-			# Set Y to plane height (0 for table surface)
-			y = 0.0
-			
-			self.true_intercept = np.array([x, y, z])
+			self.true_intercept = np.array([u, v])
 			
 			# Update display in controls panel
 			if hasattr(self, 'controls_panel'):
 				self.controls_panel.intercept_display.setText(
-					f"X: {x:.3f} m\nY: {y:.3f} m\nZ: {z:.3f} m"
+					f"U: {u:.3f} m\nV: {v:.3f} m\n(Plane coords)"
 				)
 			
 			# Update marker
-			self.true_intercept_marker.setData([x], [z])
+			self.true_intercept_marker.setData([u], [v])
 			
-			print(f"True intercept set to: [{x:.3f}, {y:.3f}, {z:.3f}]")
+			print(f"True intercept set to UV: [{u:.3f}, {v:.3f}]")
 	
 	def _on_predictor_toggled(self, pred_id, state):
 		"""Handle predictor enable/disable."""
@@ -296,34 +376,30 @@ class PredictorTestTab(QtWidgets.QWidget):
 		print("Results cleared")
 	
 	def _initialize_predictors(self):
-		"""Initialize predictor instances based on enabled checkboxes."""
-		try:
-			from Ball_Tracking.ekf import KalmanFilter3D, EKF3DDrag, BallisticLSQ
-		except ImportError:
-			print("Warning: Could not import predictors from Ball_Tracking.ekf")
-			return
-		
 		self.predictors.clear()
 		
-		if self.wizard.data.table_plane is not None:
-			n = np.asarray(self.wizard.data.table_plane.n, float).reshape(3)
+		# Get gravity vector from plane normal
+		if self.wizard and self.wizard.data and self.wizard.data.table_plane:
+			plane = self.wizard.data.table_plane
+			n = np.array(plane.n, float)
 			n /= (np.linalg.norm(n) + 1e-12)
-			g_vec = -9.81 * n
-			print("g_vec: ", g_vec)
+			g_vec = -9.81 * n  # Gravity opposite to normal
+			print(f"Gravity vector: {g_vec}")
 		else:
-			g_vec = np.asarray([0.0, 9.81, 0.0], float) 
+			g_vec = np.array([0.0, -9.81, 0.0], float)
+			print("Warning: Using default gravity (no plane)")
 		
 		# LSQ
 		if PREDICTOR_CONFIGS['LSQ']['enabled']:
 			self.predictors['LSQ'] = BallisticLSQ(g=g_vec, R_xyz=R_XYZ)
 		
-		# KF (Linear, no drag)
+		# KF (No drag)
 		if PREDICTOR_CONFIGS['KF']['enabled']:
-			self.predictors['KF'] =  KalmanFilter3D(g=g_vec, gamma=0.0, Q_pos=Q_POS, Q_vel=Q_VEL, R_xyz=R_XYZ)
+			self.predictors['KF'] = KalmanFilter3D(g=g_vec, gamma=0.0, Q_pos=Q_POS, Q_vel=Q_VEL, R_xyz=R_XYZ)
 		
-		# KF-Drag
+		# KF-Drag (Linear drag)
 		if PREDICTOR_CONFIGS['KF-Drag']['enabled']:
-			gamma = 0.5
+			gamma = 0.5  # Linear drag coefficient
 			self.predictors['KF-Drag'] = KalmanFilter3D(g=g_vec, gamma=gamma, Q_pos=Q_POS, Q_vel=Q_VEL, R_xyz=R_XYZ)
 		
 		# EKF (Quadratic drag)
@@ -337,7 +413,7 @@ class PredictorTestTab(QtWidgets.QWidget):
 		if self.true_intercept is None:
 			QtWidgets.QMessageBox.warning(
 				self, "No True Intercept",
-				"Please set the true interception point by double-clicking on the XZ plane plot."
+				"Please set the true interception point by double-clicking on the UV plane plot."
 			)
 			return
 		
@@ -379,11 +455,12 @@ class PredictorTestTab(QtWidgets.QWidget):
 		detections = []
 		for i, meta in enumerate(meta_list):
 			meas_xyz = meta.get('meas_xyz')
+			timestamp = meta.get('timestamp')
 			if meas_xyz is not None:
 				detections.append({
 					'index': i,
 					'position': np.array(meas_xyz, dtype=float),
-					'timestamp': meta.get('timestamp', i * EKF_DT)
+					'timestamp': timestamp if timestamp is not None else i * 0.0111  # ~90 Hz
 				})
 		
 		if len(detections) < 3:
@@ -397,33 +474,47 @@ class PredictorTestTab(QtWidgets.QWidget):
 			return
 		
 		print(f"Running test with {len(detections)} detections")
+		print(f"Time range: {detections[0]['timestamp']:.3f} to {detections[-1]['timestamp']:.3f}")
 		
-		# Process detections
+		# Initialize all predictors with first few observations
+		init_obs = [(det['timestamp'], det['position']) for det in detections[:min(3, len(detections))]]
+		for pred_id, predictor in self.predictors.items():
+			predictor.initialize(init_obs)
+			print(f"{pred_id} initialized with {len(init_obs)} observations")
+		
+		# Process remaining detections
 		total = len(detections)
-		for iteration, det in enumerate(detections):
+		for iteration in range(len(init_obs), total):
+			det = detections[iteration]
 			pos = det['position']
+			t = det['timestamp']
 			
 			# Update each predictor
 			for pred_id, predictor in self.predictors.items():
-				# Feed measurement
-				if hasattr(predictor, 'update'):
-					predictor.update(pos)
-				elif hasattr(predictor, 'add_measurement'):
-					predictor.add_measurement(pos)
+				# Predict to current time
+				predictor.predict(t_abs=t)
+				
+				# Update with measurement
+				predictor.update_xyz(pos, t_abs=t)
 				
 				# Get interception prediction
-				intercept_point = self._get_intercept_prediction(predictor, pred_id)
+				intercept_point_world = self._get_intercept_prediction(predictor, pred_id)
 				
-				if intercept_point is not None:
-					# Calculate distance from true intercept
-					distance = np.linalg.norm(intercept_point - self.true_intercept)
+				if intercept_point_world is not None:
+					# Convert to UV coordinates
+					intercept_uv = self._world_to_uv(intercept_point_world)
 					
-					# Store result
-					self.test_results[pred_id].append({
-						'iteration': iteration,
-						'point': intercept_point.copy(),
-						'distance': distance
-					})
+					if intercept_uv is not None:
+						# Calculate distance from true intercept (in UV space)
+						distance = np.linalg.norm(intercept_uv - self.true_intercept)
+						
+						# Store result
+						self.test_results[pred_id].append({
+							'iteration': iteration,
+							'point_uv': intercept_uv.copy(),
+							'point_world': intercept_point_world.copy(),
+							'distance': distance
+						})
 			
 			# Update progress
 			if hasattr(self, 'controls_panel'):
@@ -443,34 +534,33 @@ class PredictorTestTab(QtWidgets.QWidget):
 		print("Test complete")
 	
 	def _get_intercept_prediction(self, predictor, pred_id):
-		"""Get intercept prediction from a predictor instance."""
-		plane_y = 0.0  # Table plane at y=0
+		"""Get intercept prediction from a predictor instance (in world coordinates)."""
+		if not self.wizard or not self.wizard.data or not self.wizard.data.table_plane:
+			return None
+		
+		plane = self.wizard.data.table_plane
+		n = np.array(plane.n, float)
+		n /= np.linalg.norm(n)
+		d = -np.dot(n, plane.p0)  # Plane equation: n·x + d = 0
 		
 		try:
-			# For LSQ
-			if pred_id == 'LSQ':
-				if hasattr(predictor, 'predict_trajectory'):
-					traj = predictor.predict_trajectory(t_max=2.0, dt=0.01)
-					if traj is not None and len(traj) > 0:
-						# Find first point at or below plane
-						for pt in traj:
-							if pt[1] <= plane_y:
-								return pt
-						# If no intersection, return last point
-						return traj[-1]
-				return None
+			# Use the proper plane intercept method
+			if hasattr(predictor, 'predict_intercept_with_plane'):
+				result = predictor.predict_intercept_with_plane(n, d, t_max=2.0, step=0.01)
+				if result is not None:
+					t_hit, p_hit = result
+					if p_hit is not None:
+						return np.array(p_hit[:3])  # [x, y, z] in world coords
 			
-			# For KF/EKF
-			if hasattr(predictor, 'predict_intercept'):
-				intercept = predictor.predict_intercept(plane_y=plane_y)
-				if intercept is not None:
-					return np.array(intercept[:3])  # [x, y, z]
-			
-			# Fallback: use current state
+			# Fallback: use current state projected to plane
 			if hasattr(predictor, 'x'):
 				state = predictor.x
 				if len(state) >= 3:
-					return np.array([state[0], state[1], state[2]])
+					p = state[:3]
+					# Project to plane along normal
+					dist_to_plane = np.dot(n, p) + d
+					p_on_plane = p - dist_to_plane * n
+					return p_on_plane
 					
 		except Exception as e:
 			print(f"Error getting intercept from {pred_id}: {e}")
@@ -483,26 +573,26 @@ class PredictorTestTab(QtWidgets.QWidget):
 			if not results:
 				continue
 				
-			# Extract data
-			points = np.array([r['point'] for r in results])
+			# Extract data (UV coordinates)
+			points_uv = np.array([r['point_uv'] for r in results])
 			iterations = np.array([r['iteration'] for r in results])
 			distances = np.array([r['distance'] for r in results])
 			
-			# Update XZ plane scatter
-			x_coords = points[:, 0]
-			z_coords = points[:, 2]
+			# Update UV plane scatter
+			u_coords = points_uv[:, 0]
+			v_coords = points_uv[:, 1]
 			
 			# Create fading alpha values
-			alphas = np.linspace(0.3, 1.0, len(points))
+			alphas = np.linspace(0.3, 1.0, len(points_uv))
 			
 			self.predictor_scatters[pred_id].setData(
-				x_coords, z_coords,
+				u_coords, v_coords,
 				brush=[pg.mkBrush(*PREDICTOR_CONFIGS[pred_id]['color'], int(a * 255)) 
 					for a in alphas]
 			)
 			
 			# Update line
-			self.predictor_lines[pred_id].setData(x_coords, z_coords)
+			self.predictor_lines[pred_id].setData(u_coords, v_coords)
 			
 			# Update distance plot
 			self.distance_curves[pred_id].setData(iterations, distances)
@@ -528,7 +618,7 @@ class PredictorTestTab(QtWidgets.QWidget):
 			final_dist = distances[-1]
 			mean_dist = np.mean(distances)
 			min_dist = np.min(distances)
-			min_iteration = distances.index(min_dist) + 1
+			min_iteration = distances.index(min_dist)
 			
 			summary += f"{PREDICTOR_CONFIGS[pred_id]['name']}:\n"
 			summary += f"  Final: {final_dist:.4f} m\n"
@@ -623,7 +713,7 @@ class PredictorControlsPanel(QtWidgets.QWidget):
 		intercept_label.setStyleSheet("font-weight: bold;")
 		control_layout.addWidget(intercept_label)
 		
-		self.intercept_display = QtWidgets.QLabel("Not set\n(double-click on XZ plane)")
+		self.intercept_display = QtWidgets.QLabel("Not set\n(double-click on UV plane)")
 		self.intercept_display.setWordWrap(True)
 		self.intercept_display.setStyleSheet("padding: 5px; background: #2a2a2a; border-radius: 3px;")
 		control_layout.addWidget(self.intercept_display)
