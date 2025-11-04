@@ -60,6 +60,7 @@ GATE_ALPHA  = None
 # IPC rate limit - OPTIMIZED FOR SPARSE UPDATES
 IPC_MIN_PERIOD_S = 0.05  # 20Hz max during descent (was 30Hz always)
 DESCENT_SEND_INTERVAL_S = 0.1  # Send every 100ms during descent for smooth tracking
+POSTBUFFER_SEC = 0.5
 
 REVIEW_OUT_DIR = "captures"
 B_LOGO_PATH  = "Assets/BULLSEYE.png"
@@ -180,6 +181,27 @@ class CameraWorker(QtCore.QThread):
 		self.LOSE_AFTER_MISSES = 30        # misses to drop TRACKING
 		self.PENDING_MISS_LIMIT = 2       # misses to drop PENDING
 
+		
+		# Adaptive search region parameters
+		self.search_radius_base = 24      # Initial tight search radius (px)
+		self.search_radius_current = 24   # Current search radius (grows on misses)
+		self.search_radius_max = 120      # Maximum search radius
+		self.search_radius_growth = 12    # Pixels to add per miss
+		self.depth_tol_base = 100         # Fixed depth tolerance (mm)
+		self.consecutive_misses = 0       # Track misses to grow search region
+		
+		# Flight phase timing constraints
+		self.phase_start_time = {}        # Track when each phase started
+		self.MAX_ASCENDING_TIME = 0.7     # Max time in ascending (seconds)
+		self.MAX_APEX_TIME = 0.3          # Max time at apex (seconds)
+		self.MAX_DESCENDING_TIME = 0.7    # Max time in descending (seconds)
+		self.MIN_POSITION_CHANGE = 0.02   # Min movement in 0.2s (meters)
+		self.last_position_check_time = 0.0
+		self.last_position_check_xyz = None
+		
+		# Out-of-frame tracking
+		self.ball_out_of_frame = False    # Flag when ball prediction is out of frame
+		self.out_of_frame_pred_xyz = None # Last known predicted XYZ when out of frame
 		#? Test
 		self.do_blob_expansion = False
 
@@ -188,7 +210,7 @@ class CameraWorker(QtCore.QThread):
 		self.review = None
 		
 		# --- Review pre/post buffers (±1s) ---
-		self._prebuf = deque(maxlen=int(50)) 
+		self._prebuf = deque(maxlen=int(30)) 
 		self._postroll_until = 0.0
 
 		self.SEARCH_CARD = cv2.imread(SEARCH_IM)
@@ -253,7 +275,14 @@ class CameraWorker(QtCore.QThread):
 		return time_since_last >= DESCENT_SEND_INTERVAL_S
 
 	def _check_for_intercept(self, now):
-
+		"""
+		Robust flight phase detection with:
+		- Phase timing limits (ascending ~0.7s, apex ~0.3s, descending ~0.7s)
+		- Minimum movement requirement
+		- Erratic path detection
+		Returns True if intercepted, 'TIMEOUT' for invalid trajectory, False otherwise.
+		Updates self.det_state automatically.
+		"""
 		# Need at least 5 positions for robust validation
 		if len(self.v_hist) < 5:
 			return False
@@ -270,30 +299,76 @@ class CameraWorker(QtCore.QThread):
 		# Robust phase detection using median of deltas
 		median_delta = np.median(deltas)
 		current_height = heights[-1]
+		current_xyz = list(self.v_hist)[-1]
 		
 		# Thresholds
 		ASCENDING_THRESH = 0.005   # 5mm upward movement
 		DESCENDING_THRESH = -0.005 # 5mm downward movement
 		INTERCEPT_HEIGHT = 0.05    # 50mm above plane
 		
-		# Determine flight phase
+		# Determine new phase based on motion
+		new_phase = None
 		if median_delta > ASCENDING_THRESH:
-			self.flight_phase = 'ASCENDING'
+			new_phase = 'ASCENDING'
 		elif median_delta < DESCENDING_THRESH:
 			if current_height < INTERCEPT_HEIGHT:
-				# Check if we're consistently descending AND very close to plane
 				if all(d < 0 for d in deltas[-2:]):  # Last 2 deltas negative
-					self.flight_phase = 'INTERCEPTED'
-					return True
+					new_phase = 'INTERCEPTED'
 				else:
-					self.flight_phase = 'DESCENDING'
+					new_phase = 'DESCENDING'
 			else:
-				self.flight_phase = 'DESCENDING'
+				new_phase = 'DESCENDING'
 		else:
-			# Near apex or hovering
-			self.flight_phase = 'APEX'
+			new_phase = 'CLIMAX'
+		
+		# Track phase transitions
+		old_phase = self.det_state
+		if new_phase != old_phase and new_phase in ['ASCENDING', 'CLIMAX', 'DESCENDING', 'INTERCEPTED']:
+			self.phase_start_time[new_phase] = now
+			self.det_state = new_phase
+			self.event.emit(f"Phase: {old_phase} -> {new_phase}")
+		
+		# Check phase timing constraints
+		if self.det_state == 'ASCENDING':
+			phase_duration = now - self.phase_start_time.get('ASCENDING', now)
+			if phase_duration > self.MAX_ASCENDING_TIME:
+				self.event.emit(f"Ascending timeout ({phase_duration:.2f}s)")
+				return 'TIMEOUT'
+		
+		elif self.det_state == 'CLIMAX':
+			phase_duration = now - self.phase_start_time.get('CLIMAX', now)
+			if phase_duration > self.MAX_APEX_TIME:
+				self.event.emit(f"Apex timeout ({phase_duration:.2f}s)")
+				return 'TIMEOUT'
+		
+		elif self.det_state == 'DESCENDING':
+			phase_duration = now - self.phase_start_time.get('DESCENDING', now)
+			if phase_duration > self.MAX_DESCENDING_TIME:
+				self.event.emit(f"Descending timeout ({phase_duration:.2f}s)")
+				return 'TIMEOUT'
+		
+		# Check minimum movement (every 0.2s)
+		if now - self.last_position_check_time > 0.2:
+			if self.last_position_check_xyz is not None:
+				movement = np.linalg.norm(current_xyz - self.last_position_check_xyz)
+				if movement < self.MIN_POSITION_CHANGE:
+					self.event.emit(f"Insufficient movement ({movement*1000:.1f}mm)")
+					return 'TIMEOUT'
+			self.last_position_check_time = now
+			self.last_position_check_xyz = current_xyz.copy()
+		
+		# Check for erratic transitions
+		if len(self.phase_start_time) > 3:
+			recent_times = sorted(self.phase_start_time.values(), reverse=True)[:3]
+			if recent_times[0] - recent_times[2] < 0.15:
+				self.event.emit("Erratic phase changes detected")
+				return 'TIMEOUT'
+		
+		if new_phase == 'INTERCEPTED':
+			return True
 		
 		return False
+
 
 
 	# ---------- Main loop ----------
@@ -665,6 +740,20 @@ class CameraWorker(QtCore.QThread):
 									pred_px = self.fallback_pixel_vel()
 								
 								meta["pred_px"] = pred_px
+
+								# Check if prediction is out of frame or near top
+								pred_y_ratio = pred_px[1] / base_h
+								if pred_px[0] < 0 or pred_px[0] >= base_w or pred_px[1] < 0 or pred_px[1] >= base_h or pred_y_ratio < 0.01:
+									self.ball_out_of_frame = True
+									self.out_of_frame_pred_xyz = p_pred.copy()
+									# Don't increment miss streak - ball is expected to be out of frame
+									if self.det_state == "ASCENDING":
+										# Ball went out of top - prepare for descent
+										meta["out_of_frame"] = "top"
+									else:
+										meta["out_of_frame"] = "edge"
+								else:
+									self.ball_out_of_frame = False
 								meta["ekf_pred"] = p_pred
 								meta["tracker_state"] = self.tracker.x.tolist() if p_pred is not None else None
 								meta["pred_r"] = self.calib_radius_px
@@ -696,8 +785,9 @@ class CameraWorker(QtCore.QThread):
 										
 										# Calculate plane coordinates
 										intercept_uv = (p_hit - self.plane.p0) @ self.plane.R_w
-										x_mm = float(intercept_uv[0])*1000.0 + 450.0
-										y_mm = float(intercept_uv[1])*1000.0 + 450.0
+										x_mm = float(intercept_uv[0]*1000.0 + self.plane.width_m/2)
+										y_mm = float(intercept_uv[1]*1000.0 + self.plane.length_m/2)
+										#CHECK THIS
 										
 										# Validate bounds
 										if not self._is_in_bounds(x_mm, y_mm):
@@ -741,7 +831,7 @@ class CameraWorker(QtCore.QThread):
 							meta["pred_px"] = (int(pred_px[0]), int(pred_px[1]))
 
 						# Focused Extraction from Depth Feed
-						cxy, depth_mm, exp_r, xyz_p = self._tracking_detector_scheduler(depth_u16, self.pos_hist[-1], pred_px, self.calib_radius_px, self.ball_depth_mm, self.v_hist[-1], pred_depth_mm, base_w, base_h, debug_dict=debug_dict)
+						cxy, depth_mm, exp_r, xyz_p = self._tracking_detector_adaptive(depth_u16, self.pos_hist[-1], self.v_hist[-1], pred_px, self.ball_depth_mm,  pred_depth_mm, base_w, base_h, debug_dict=debug_dict)
 						if debug_dict and meta.get("debug") is not None:
 							meta["debug"] = debug_dict
 						# print("exp_r: ", exp_r)
@@ -781,14 +871,19 @@ class CameraWorker(QtCore.QThread):
 									dpx, dpy = _map_px_for_display(self.rot_k, px, py, base_w, base_h)
 									cv2.circle(show_bgr, (int(dpx), int(dpy)), 5, (255, 255, 255), 1, cv2.LINE_AA)
 						else:
-							self.miss_streak += 1
+							# Only increment miss streak if not expected to be out of frame
+							if not self.ball_out_of_frame:
+								self.miss_streak += 1
+							else:
+								# Ball is expected to be out of frame, don't penalize
+								pass
 							self.v_hist.append(p_pred)
 							# self.pos_hist.append((pred_px[0], pred_px[1]))
 							
 							if self.miss_streak >= self.LOSE_AFTER_MISSES:
 								# start post-roll then drop back to IDLE
 								if self.enable_record and self.review and self.review.active:
-									self._postroll_until = time.time() + 1
+									self._postroll_until = time.time() + POSTBUFFER_SEC
 								self.det_state = "IDLE"
 								self.validated_detection = False
 								self.tracker_initialized = False
@@ -801,7 +896,26 @@ class CameraWorker(QtCore.QThread):
 								self.event.emit("Ball lost - EKF reset")
 
 						# After updates, check for intercept and update the flight stage state
-						self._check_for_intercept()
+						# Check for intercept and handle timeouts
+						intercept_result = self._check_for_intercept(now)
+						if intercept_result == "TIMEOUT":
+							# Invalid trajectory - reset to IDLE
+							self.det_state = "IDLE"
+							self.validated_detection = False
+							self.tracker_initialized = False
+							self.tracker = None
+							self.hit_streak = 0
+							self.miss_streak = 0
+							self.pos_hist.clear()
+							self.v_hist.clear()
+							self.phase_start_time.clear()
+							self.trajectory_points = []
+						# Trigger post-roll to save the capture
+						if self.enable_record and self.review and self.review.active:
+							self._postroll_until = time.time() + POSTBUFFER_SEC
+							self.event.emit("Trajectory validation failed - RESET")
+						elif intercept_result == True:
+							self.det_state = "INTERCEPTED"
 
 					# Intercepted, return to "IDLE" after 5 second cool down
 					elif self.det_state == "INTERCEPTED":
@@ -815,6 +929,9 @@ class CameraWorker(QtCore.QThread):
 						self.v_hist.clear()
 						self.tracker_observations.clear()
 						self.trajectory_points = []
+						# Trigger post-roll to save the successful intercept
+						if self.enable_record and self.review and self.review.active:
+							self._postroll_until = time.time() + POSTBUFFER_SEC
 
 					else:
 						if time.time() - intercept_time > 5:
@@ -838,7 +955,8 @@ class CameraWorker(QtCore.QThread):
 								self._postroll_until = 0.0
 						else:
 							# normal ticking while recording (during pre/detect/track)
-							self.review.tick(depth_u16, meta)
+							if self.review and self.review.active:
+								self.review.tick(depth_u16, meta)
 				
 				pend = self.det_state == "PENDING"
 				self.fast_status.emit(True, pend, self.validated_detection)
@@ -1169,46 +1287,43 @@ class CameraWorker(QtCore.QThread):
 
 		return best, best_xyz
 
-	def _tracking_detector_scheduler(self, depth_u16, last_px, pred_px, calib_r_px, depth_mm, prev_xyz, pred_depth_mm, base_w, base_h, debug_dict=None):
-
-		stages = [
-			dict(search_radius_px= max(24, int(2*calib_r_px)), depth_tol_mm=100),
-			dict(search_radius_px= 60, depth_tol_mm=200),
-			dict(search_radius_px=100, depth_tol_mm=500),
-		]
-		# Ensure we stay on-frame
+	def _tracking_detector_adaptive(self, depth_u16, last_px, prev_xyz, pred_px, depth_mm, pred_depth_mm, base_w, base_h, debug_dict=None):
+		"""
+		Adaptive search region: starts tight, grows on consecutive misses.
+		Uses fixed depth band instead of dynamic banding.
+		"""
+		# Ensure prediction stays on-frame
 		pred_px = (int(np.clip(pred_px[0], 0, base_w-1)), int(np.clip(pred_px[1], 0, base_h-1)))
 
 		if debug_dict is not None:
-			debug_dict["stages"] = []
-	
-		for stage_idx, st in enumerate(stages):
-			stage_debug = {} if debug_dict is not None else None
-			
-			cxy, depth_mm, exp_r, xyz_p = self._tracking_detector(
-				depth_u16, last_px, pred_px, depth_mm, pred_depth_mm, prev_xyz, calib_r_px,
-				search_radius_px=st["search_radius_px"],
-				depth_tol_mm=st["depth_tol_mm"]
+			debug_dict["search_radius"] = self.search_radius_current
+			debug_dict["consecutive_misses"] = self.consecutive_misses
+		
+		# Use current adaptive search radius with fixed depth tolerance
+		cxy, depth_mm, exp_r, xyz_p = self._tracking_detector(
+			depth_u16, last_px, prev_xyz, pred_px, depth_mm, pred_depth_mm,
+			search_radius_px=self.search_radius_current,
+			depth_tol_mm=self.depth_tol_base
+		)
+		
+		if cxy is not None and depth_mm is not None:
+			# Detection found - reset search region to base
+			self.search_radius_current = self.search_radius_base
+			self.consecutive_misses = 0
+			return cxy, depth_mm, exp_r, xyz_p
+		else:
+			# Miss - expand search region
+			self.consecutive_misses += 1
+			self.search_radius_current = min(
+				self.search_radius_current + self.search_radius_growth,
+				self.search_radius_max
 			)
-			
 			if debug_dict is not None:
-				stage_debug["stage_number"] = stage_idx
-				stage_debug["params"] = st
-				debug_dict["stages"].append(stage_debug)
-			
-			if cxy is not None and depth_mm is not None:
-				if debug_dict is not None:
-					debug_dict["successful_stage"] = stage_idx
-				return cxy, depth_mm, exp_r, xyz_p
-		
-		if debug_dict is not None:
-			debug_dict["successful_stage"] = None
-		
-		return None, None, None, None
+				debug_dict["expanded_to"] = self.search_radius_current
+			return None, None, None, None
 
-	def _tracking_detector(self, depth_u16, last_px, pred_xy, ball_depth_mm,
-                       pred_depth_mm, prev_xyz, expected_r_px, search_radius_px=200,
-                       depth_tol_mm=15):
+
+	def _tracking_detector(self, depth_u16, last_px, prev_xyz, pred_xy, ball_depth_mm, pred_depth_mm, search_radius_px=200, depth_tol_mm=15):
 
 		# --- Depth -> mm
 		depth_mm = depth_u16.astype(np.float32) * float(self.depth_scale) * 1000.0
@@ -1229,10 +1344,15 @@ class CameraWorker(QtCore.QThread):
 
 		band = cv2.morphologyEx(band, cv2.MORPH_OPEN, np.ones((3,3), np.uint8))
 
-		# --- 2) Search disc (centre = pred, pad by motion vs last so we don’t miss)
+		# --- 2) Physics radius clamp + 2x diameter cap base
+		r_phys_hint = self._expected_ball_radius_px(center_mm)
+		r_phys_hint = float(np.clip(r_phys_hint, 3.0, 80.0))  # robust clamp
+		diam_hint  = 2.0 * r_phys_hint
+
+		# --- 3) Search disc (centre = pred, pad by motion vs last so we don’t miss)
 		dx, dy = float(pred_xy[0] - last_px[0]), float(pred_xy[1] - last_px[1])
 		d_pix = float(np.hypot(dx, dy))
-		sr = int(max(search_radius_px, d_pix + 2.0*float(expected_r_px), 40))
+		sr = int(max(search_radius_px, d_pix + 2.0*float(diam_hint), 40))
 
 		px = int(np.clip(pred_xy[0], 0, W-1))
 		py = int(np.clip(pred_xy[1], 0, H-1))
@@ -1241,11 +1361,6 @@ class CameraWorker(QtCore.QThread):
 		cv2.circle(disc, (px, py), sr, 255, -1)
 
 		mask = cv2.bitwise_and(band, disc)
-
-		# --- 3) Physics radius clamp + 2x diameter cap base
-		r_phys_hint = self._expected_ball_radius_px(center_mm) or float(expected_r_px)
-		r_phys_hint = float(np.clip(r_phys_hint, 3.0, 80.0))  # robust clamp
-		diam_hint  = 2.0 * r_phys_hint
 
 		# --- 4) Connected components over mask (same as global)
 		num, labels, stats, centroids = cv2.connectedComponentsWithStats(mask, connectivity=8)
@@ -1332,14 +1447,14 @@ class CameraWorker(QtCore.QThread):
 		if best_cnt is None or found_cxy is None:
 			return None, None, None, None
 		
-		if prev_xyz is not None and found_xyz is not None:
-			prev_xyz = np.asarray(prev_xyz, dtype=float).reshape(3)
-			curr_xyz = np.asarray(found_xyz, dtype=float).reshape(3)
-			if np.isfinite(prev_xyz).all() and np.isfinite(curr_xyz).all():
-				jump_m = float(np.linalg.norm(curr_xyz - prev_xyz))
-				if jump_m > 0.3:
-					print(f"[TRACKING] Reject: XYZ jump {jump_m:.3f} m > 0.3 m")
-					return None, None, None, None
+		# if prev_xyz is not None and found_xyz is not None:
+		# 	prev_xyz = np.asarray(prev_xyz, dtype=float).reshape(3)
+		# 	curr_xyz = np.asarray(found_xyz, dtype=float).reshape(3)
+		# 	if np.isfinite(prev_xyz).all() and np.isfinite(curr_xyz).all():
+		# 		jump_m = float(np.linalg.norm(curr_xyz - prev_xyz))
+		# 		if jump_m > 0.3:
+		# 			print(f"[TRACKING] Reject: XYZ jump {jump_m:.3f} m > 0.3 m")
+		# 			return None, None, None, None
 
 		# --- 5) Final depth = median inside accepted component (same as global option)
 		m = np.zeros_like(mask, np.uint8)
