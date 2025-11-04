@@ -3,8 +3,6 @@
 # IPC (ControlListener/InterceptPublisher) and Arduino serial
 # ReviewCapture (pre/post ring buffer with mp4 + meta.json)
 
-'''okay now i need to improve my detection during the tracking phase. This is being thrown off at the moment due to very poor depth estimations, causing the banding to fail. The predictors are pretty '''
-
 from copy import deepcopy
 import sys, os, time, json, math, threading
 import subprocess, pathlib
@@ -45,13 +43,19 @@ RADIUS_CONSISTENCY_THRESHOLD = 0.2  # 20% variation allowed in radius between fr
 # EKF tuning
 EKF_DT = 1/90.0
 Q_POS       = 1e-4
-Q_VEL       = 3e-2
-R_XYZ       = (3e-4, 3e-4, 1.0e-3) 
+
+# If no-drag undershoots:
+Q_VEL = 5e-2   # Increase - let velocity adapt faster
+# If predictions are jittery:
+Q_VEL = 1e-2   # Decrease - smoother predictions
+R_XYZ       = (3e-4, 3e-4, 3e-3) 
+#If filter is too slow to respond:
+R_XYZ = (1e-4, 1e-4, 5e-4)  # Trust measurements more
+#If filter is too jittery:
+# R_XYZ = (5e-4, 5e-4, 2e-3)  # Trust measurements less
+
 GATE_ALPHA  = None 
-# Q_POS = 1e-5
-# Q_VEL = 1e-3
-# R_XYZ = (5e-4, 5e-4, 1.8e-3)
-# GATE_ALPHA = 0.99
+
 
 # IPC rate limit
 IPC_MIN_PERIOD_S = 1.0 / 30.0
@@ -69,7 +73,18 @@ WIZARD_W = "Assets/WIZARD_W.png"
 
 # ============================================================
 
+# Distance from prediction
+'''Another difference with D415 is that its projector component is always on, whilst the projector on D435 / D435i pulses in line with exposure. You can enable a setting called Emitter Always On to keep the projector always on so that it replicates the behaviour of the D415's projector.
 
+The camera can be set for regional light operating frequencies of 50 Hz by setting the Power Line Frequency option to 50. If this does not work for you then you can set the FPS speed to the closest matching frequency to the operating frequency of the lights. The nearest FPS to 50 Hz would be 60 FPS, though it would not be an ideal match due to the 10 Hz difference.'''
+
+'''Medium Density'''
+
+'''Increasing the camera's Laser Power setting to its maximum value of '360' or using an external pattern projector with a higher power output / range can help with this.'''
+
+'''Fluorescent lights such as the ceiling strip-lights in RGB image 2 can also cause interference, as they contain hot gases that flicker at frequencies that are difficult to see with the human eye. They can be compensated for by setting the RGB option Power Line Frequency to 30, 50 or 60 (Hz) depending on what the power frequency is in your country. For example, in Europe it is typically 50, whilst North America is 60. The link below has a list of the frequencies for each country.'''
+
+'''swap camera dir'''
 # =================== Core tracking worker (QThread) ===============
 class CameraWorker(QtCore.QThread):
 	frame = QtCore.pyqtSignal(QtGui.QImage)     # live frame for display
@@ -224,7 +239,8 @@ class CameraWorker(QtCore.QThread):
 				if self.req_fast:
 					self.frame.emit(bgr_np_to_qimage(cv2.imread(FAST_IM)))
 
-			authority = "LIVE" if (self.ctrl and self.ctrl.live_enabled) else "SIM"
+			# authority = "LIVE" if (self.ctrl and self.ctrl.live_enabled) else "SIM"
+			authority = "LIVE"
 			
 			if not ok:
 				now = time.time()
@@ -507,7 +523,6 @@ class CameraWorker(QtCore.QThread):
 										
 										self.event.emit("BALL DETECTED! Tracker ACTIVE")
 						else:
-							print('pendinf failed')
 							self.miss_streak += 1
 
 						# Time out PENDING if we haven't validated in time or too many misses
@@ -571,25 +586,32 @@ class CameraWorker(QtCore.QThread):
 									d_use = float(self.plane.d)
 									t_hit, p_hit = self.tracker.predict_intercept_with_plane(n_use, d_use, t_max=2.0)
 									
+									
 									if t_hit is not None and p_hit is not None:
+										intercept_uv = (p_hit - self.plane.p0) @ self.plane.R_w
+										print("x: ",float(intercept_uv[0])*1000.0+450.0)
+										print("y: ",float(intercept_uv[1])*1000.0+450.0)
 										meta["intercept_t"] = float(t_hit)
 										meta["intercept_xyz"] = [float(p_hit[0]), float(p_hit[1]), float(p_hit[2])]
 										
-										# Publish to IPC/Arduino
-										if (authority == "LIVE") and self.itc_pub and (now - self.last_pub_ts) >= IPC_MIN_PERIOD_S:
-											try:
-												self.itc_pub.publish(
-													x_mm=float(p_hit[0])*1000.0,
-													y_mm=float(p_hit[1])*1000.0,
-													t_hit_s=float(t_hit),
-													source="tracker"
-												)
-												self.last_pub_ts = now
-											except Exception as e:
-												self.event.emit(f"[IPC] publish failed: {e}")
-										
-										if (authority == "LIVE") and self.send_to_arduino:
-											self.serial_sender.send(p_hit[0], p_hit[1], t_hit)
+										# Publish to IPC and Arduino whenever we have an intercept in LIVE mode
+										if authority == "LIVE":
+											# Send to IPC (for simulation)
+											if self.itc_pub and (now - self.last_pub_ts) >= IPC_MIN_PERIOD_S:
+												try:
+													self.itc_pub.publish(
+														x_mm=float(intercept_uv[0])*1000.0+450.0,
+														y_mm=float(intercept_uv[1])*1000.0+450.0,
+														t_hit_s=float(t_hit),
+														source="tracker"
+													)
+													self.last_pub_ts = now
+												except Exception as e:
+													self.event.emit(f"[IPC] publish failed: {e}")
+											
+											# Send to Arduino (if enabled)
+											if self.send_to_arduino:
+												self.serial_sender.send(p_hit[0], p_hit[1], t_hit)
 						else:
 							# No EKF yet, use simple prediction
 							pred_px = self.fallback_pixel_vel()
@@ -2331,5 +2353,3 @@ def main():
 
 if __name__ == "__main__":
 	main()
-
-'''i think you are saving full images in the debug info which is unnecessary, we just need the single depth frame from the .npz file which we already have and we can recreate the other intermediate detection steps using the same detection functions. Just pass the necessary inputs and depth image into detection debug viewer and make it call the functions in deadshot to generate the necessary visuals.'''

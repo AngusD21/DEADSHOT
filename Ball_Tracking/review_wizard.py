@@ -250,7 +250,8 @@ class ReviewWizard(QtWidgets.QWidget):
 		self.timer.timeout.connect(self._on_tick)
 
 		# Accumulate state
-		self.accumulate_enabled = True
+		self.accumulate_balls = True
+		self.accumulate_traj = False
 		self.history_len = 50
 		self._hist_balls = [] 
 		self._hist_traj3d = []
@@ -360,9 +361,14 @@ class ReviewWizard(QtWidgets.QWidget):
 			print(f"Could not load Predictor Test panel: {e}")
 
 		# --- onion-skin pools for traj history (2D) ---
-		self._traj2d_uv = []
+		self._traj2d_uv = []   
 		self._traj2d_un = []
 		self._traj2d_vn = []
+
+		# 2D onion-skin pools for balls (UV/UN/VN)
+		self._ball2d_uv = []   
+		self._ball2d_un = []
+		self._ball2d_vn = []
 
 		# ---------- Plane polygons (UV / UN / VN) ----------
 		plane_pen = pg.mkPen(0, 200, 255, 180, width=2)
@@ -455,13 +461,18 @@ class ReviewWizard(QtWidgets.QWidget):
 
 		# Toggles
 		self.chk_plane   = QtWidgets.QCheckBox("Draw table plane")
+		self.chk_roi    = QtWidgets.QCheckBox("Draw ROI")
 		self.chk_path    = QtWidgets.QCheckBox("Draw predicted path")
 		self.chk_draw_balls   = QtWidgets.QCheckBox("Draw ball")
-		self.chk_accum   = QtWidgets.QCheckBox("Accumulate (onion-skin)")
+		self.chk_accum_balls   = QtWidgets.QCheckBox("Accumulate Balls")
+		self.chk_accum_traj   = QtWidgets.QCheckBox("Accumulate Trajectories")
 		self.chk_fade   = QtWidgets.QCheckBox("Fade by distance")
 		self.chk_track   = QtWidgets.QCheckBox("Track Ball")
-		for c in (self.chk_plane, self.chk_path, self.chk_draw_balls, self.chk_accum, self.chk_fade, self.chk_track):
+		self.chk_accum_traj.setChecked(False)
+		self.chk_roi.setChecked(False)
+		for c in (self.chk_plane, self.chk_path, self.chk_draw_balls, self.chk_accum_balls, self.chk_fade, self.chk_track):
 			c.setChecked(True)
+		for c in (self.chk_plane, self.chk_path, self.chk_draw_balls, self.chk_accum_balls, self.chk_fade, self.chk_track, self.chk_accum_traj, self.chk_roi):
 			f.addRow(c)
 		
 		self.context_stack.addWidget(opts)  # Index 0
@@ -513,7 +524,9 @@ class ReviewWizard(QtWidgets.QWidget):
 		self.chk_track.toggled.connect(lambda _: self.render_current())
 		self.chk_path.toggled.connect(lambda _: self.render_current())
 		self.chk_draw_balls.toggled.connect(lambda _: self.render_current())
-		self.chk_accum.toggled.connect(self._on_accum_toggled)
+		self.chk_roi.toggled.connect(lambda _: self.render_current())
+		self.chk_accum_balls.toggled.connect(self._on_accum_balls_toggled)
+		self.chk_accum_traj.toggled.connect(self._on_accum_traj_toggled)
 		self.chk_fade.toggled.connect(self._on_fade_toggled)
 
 	# ---------------- Load & session ----------------
@@ -728,8 +741,12 @@ class ReviewWizard(QtWidgets.QWidget):
 			self.btn_play.setText("Play")
 			self.timer.stop()
 
-	def _on_accum_toggled(self, checked: bool):
-		self.accumulate_enabled = bool(checked)
+	def _on_accum_balls_toggled(self, checked: bool):
+		self.accumulate_balls = bool(checked)
+		self.render_current()
+
+	def _on_accum_traj_toggled(self, checked: bool):
+		self.accumulate_traj = bool(checked)
 		self.render_current()
 	
 	def _on_fade_toggled(self, checked: bool):
@@ -967,7 +984,7 @@ class ReviewWizard(QtWidgets.QWidget):
 					img = vis
 
 
-		j0 = 0 if self.accumulate_enabled else idx
+		j0 = 0 if self.accumulate_balls else idx
 		j1 = idx
 		total = max(1, j1 - j0 + 1)
 
@@ -1077,6 +1094,7 @@ class ReviewWizard(QtWidgets.QWidget):
 		depth_ok = self.data.depth_frames is not None and 0 <= idx < self.data.depth_frames.shape[0]
 		intr = self.data.intrinsics or Intrinsics(fx=600.0, fy=600.0, cx=320.0, cy=240.0)
 		scale = float(self.data.depth_scale or 0.001)
+		p_ball = None
 
 		if hasattr(self, "_frame_meshes") and self._frame_meshes:
 			for it in self._frame_meshes:
@@ -1093,14 +1111,6 @@ class ReviewWizard(QtWidgets.QWidget):
 
 		depth_u16 = self.data.depth_frames[idx]
 		P = _depth_to_points_decimate(depth_u16, intr, scale, 3)
-
-		# U, N, V = P[:,0], P[:,1], P[:,2]
-
-		# # base greyscale
-		# brushes = pg.mkBrush(230, 230, 230, 230)
-		# self.sp_uv.setData(V, U, brush=brushes, pen=None, size=3)  # x=v, y=u to match labels
-		# self.sp_un.setData(N, U, brush=brushes, pen=None, size=3)
-		# self.sp_vn.setData(N, V, brush=brushes, pen=None, size=3)
 
 		mode = self.cmb_colour.currentText()
 		m = self._meta_at(idx) or {}
@@ -1123,7 +1133,7 @@ class ReviewWizard(QtWidgets.QWidget):
 
 			if mode == "Depth":
 				# Use camera Z in world (or N in local, but you’ve been using world Z in Plane Wizard)
-				z = P_w[:, 2].astype(np.float32)
+				z = P_w[:, 1].astype(np.float32)
 				z0, z1 = np.percentile(z, [2.0, 98.0])
 				z = np.clip((z - z0) / max(1e-6, (z1 - z0)), 0.0, 1.0)
 				rgba[:, 0] = z
@@ -1133,7 +1143,7 @@ class ReviewWizard(QtWidgets.QWidget):
 				rgba[:, :3] = 0.78  # grey
 				rgba[inside_full, :3] = [0.2, 1.0, 0.2]  # green
 			elif mode == "Ball Points":
-				p_ball, r_m, is_meas = self._ball_state_world(idx)
+				p_ball, r_m, is_meas = self._ball_state_world(idx, True)
 				if p_ball is not None:
 					p_local = (p_ball - pl.p0) @ R
 					du = U - p_local[0]; dv = V - p_local[2]
@@ -1192,92 +1202,146 @@ class ReviewWizard(QtWidgets.QWidget):
 			self.uv_plane_poly.setData([], []); self.un_plane_poly.setData([], []); self.vn_plane_poly.setData([], [])
 
 		# --- ROI polygon (projected) ---
-		if pl is not None:
-			# build 8 ROI corners in world (same inputs as Plane Wizard)
-			p0 = np.asarray(pl.p0, float); u = np.asarray(pl.u, float); v = np.asarray(pl.v, float); n = np.asarray(pl.n, float)
-			w = float(getattr(pl, 'width_m', 1.5)); l = float(getattr(pl, 'length_m', 2.7))
-			y0 = float(self.data._roi.get("y_min", 0.0)); y1 = float(self.data._roi.get("y_max", 0.2))
-			roiW = _roi_corners_world(p0, u, v, n, w, l, y0, y1,
-									bool(self.data._roi.get("mirror_x", False)),
-									bool(self.data._roi.get("mirror_z", False)),
-									float(self.data._roi.get("x_extend", 0.0)),
-									float(self.data._roi.get("z_extend", 0.0)))
-			uvn = (roiW - pl.p0[None, :]) @ pl.R_w
-			UVx, UVy = _roi_square_uv_poly(uvn)   # same “square in UV” as Plane Wizard
-			self.uv_roi.setData(UVx, UVy)
+		if self.chk_roi.isChecked():
+			if pl is not None:
+				# build 8 ROI corners in world (same inputs as Plane Wizard)
+				p0 = np.asarray(pl.p0, float); u = np.asarray(pl.u, float); v = np.asarray(pl.v, float); n = np.asarray(pl.n, float)
+				w = float(getattr(pl, 'width_m', 1.5)); l = float(getattr(pl, 'length_m', 2.7))
+				y0 = float(self.data._roi.get("y_min", 0.0)); y1 = float(self.data._roi.get("y_max", 0.2))
+				roiW = _roi_corners_world(p0, u, v, n, w, l, y0, y1,
+										bool(self.data._roi.get("mirror_x", False)),
+										bool(self.data._roi.get("mirror_z", False)),
+										float(self.data._roi.get("x_extend", 0.0)),
+										float(self.data._roi.get("z_extend", 0.0)))
+				uvn = (roiW - pl.p0[None, :]) @ pl.R_w
+				UVx, UVy = _roi_square_uv_poly(uvn)   # same “square in UV” as Plane Wizard
+				self.uv_roi.setData(UVx, UVy)
 
-			# wireframe for UN/VN (12 edges) – same edge list as Plane Wizard
-			edges = [(0,1),(2,3),(4,5),(6,7),(0,2),(1,3),(4,6),(5,7),(0,4),(1,5),(2,6),(3,7)]
-			Ue, Ne, Ve = uvn[:,0], uvn[:,1], uvn[:,2]
-			def segs(xs, ys):
-				X, Y = [], []
-				for a,b in edges:
-					X += [xs[a], xs[b], np.nan]
-					Y += [ys[a], ys[b], np.nan]
-				return np.array(X), np.array(Y)
-			x_un, y_un = segs(Ue, Ne); self.un_roi.setData(x_un, y_un)
-			x_vn, y_vn = segs(Ve, Ne); self.vn_roi.setData(x_vn, y_vn)
+				# wireframe for UN/VN (12 edges) – same edge list as Plane Wizard
+				edges = [(0,1),(2,3),(4,5),(6,7),(0,2),(1,3),(4,6),(5,7),(0,4),(1,5),(2,6),(3,7)]
+				Ue, Ne, Ve = uvn[:,0], uvn[:,1], uvn[:,2]
+				def segs(xs, ys):
+					X, Y = [], []
+					for a,b in edges:
+						X += [xs[a], xs[b], np.nan]
+						Y += [ys[a], ys[b], np.nan]
+					return np.array(X), np.array(Y)
+				x_un, y_un = segs(Ue, Ne); self.un_roi.setData(x_un, y_un)
+				x_vn, y_vn = segs(Ve, Ne); self.vn_roi.setData(x_vn, y_vn)
+			else:
+				self.uv_roi.setData([], []); self.un_roi.setData([], []); self.vn_roi.setData([], [])
 		else:
 			self.uv_roi.setData([], []); self.un_roi.setData([], []); self.vn_roi.setData([], [])
 
-
-		# (A) Current EKF trajectory → 2D lines
-		traj3d = self._ekf_traj_world(idx, True)
-		if traj3d is not None and traj3d.size:
-			traj3d = self._cut_above_plane(traj3d)
-			UVN = (traj3d - pl.p0[None, :]) @ pl.R_w
-			if UVN is not None and len(UVN) >= 2:
-				U, N, V = UVN[:,0], UVN[:,1], UVN[:,2]
-				self.curve_uv.setData(V, U)  # top-down: x=V, y=U
-				self.curve_un.setData(V, N)  # side:     x=N, y=U
-				self.curve_vn.setData(U, N)  # side:     x=N, y=V
+		# Current EKF trajectory
+		if self.chk_path.isChecked():
+			traj3d = self._ekf_traj_world(idx, local=False)  # Get world coordinates
+			if traj3d is not None and traj3d.size:
+				# Cut points below the plane (in world coords)
+				traj3d = self._cut_above_plane(traj3d, local_coords=False)
+				
+				if traj3d.size > 0:
+					# Transform to local UVN coordinates
+					UVN = (traj3d - pl.p0[None, :]) @ pl.R_w
+					
+					if UVN is not None and len(UVN) >= 2:
+						U, N, V = UVN[:,0], UVN[:,1], UVN[:,2]
+						self.curve_uv.setData(U, V)  # top-down: x=U, y=V
+						self.curve_un.setData(U, N)  # side:     x=U, y=N
+						self.curve_vn.setData(V, N)  # side:     x=V, y=N
+					else:
+						self.curve_uv.setData([], []); self.curve_un.setData([], []); self.curve_vn.setData([], [])
+				else:
+					self.curve_uv.setData([], []); self.curve_un.setData([], []); self.curve_vn.setData([], [])
 			else:
 				self.curve_uv.setData([], []); self.curve_un.setData([], []); self.curve_vn.setData([], [])
 		else:
 			self.curve_uv.setData([], []); self.curve_un.setData([], []); self.curve_vn.setData([], [])
 
-		# (B) Onion-skin historical trajectories → 2D faded lines
-		if self.accumulate_enabled and self._hist_traj3d:
-			hist = self._hist_traj3d[:-1] if len(self._hist_traj3d) > 0 else []
-			K = min(30, len(hist))
-			self._ensure_traj2d_pool(K)
-			for i, pts in enumerate(reversed(hist[-K:])):
-				t = i / max(1, K-1)
-				alpha = 0.15 + 0.55*(1.0 - t)  # same fade logic
-				pen = pg.mkPen(0, 255, 255, int(alpha*255), width=1)
+		# Ball circle
+		if self.chk_draw_balls.isChecked():
+			p_ball, r_m, is_meas = self._ball_state_world(idx, True)
+			if p_ball is not None and np.isfinite(r_m) and r_m > 0 and pl is not None:
+				UVN_b = (np.asarray([p_ball], float) - pl.p0[None, :]) @ pl.R_w
+				if UVN_b is not None and len(UVN_b) == 1:
+					u0, n0, v0 = float(UVN_b[0,0]), float(UVN_b[0,1]), float(UVN_b[0,2])
+					# orthographic projection of a sphere onto plane is a circle of radius r_m in UV
+					x_uv, y_uv = self._circle_poly(u0, v0, r_m, k=64)  # top-down (U,V)
+					x_un, y_un = self._circle_poly(u0, n0, r_m, k=64)  # side (U,N)
+					x_vn, y_vn = self._circle_poly(v0, n0, r_m, k=64)  # side (V,N)
+					col = (230, 230, 255, 230) if is_meas else (255, 100, 100, 120)
+					pen = pg.mkPen(*col, width=2)
+					self.ball_uv.setPen(pen); self.ball_un.setPen(pen); self.ball_vn.setPen(pen)
+					self.ball_uv.setData(x_uv, y_uv)
+					self.ball_un.setData(x_un, y_un)
+					self.ball_vn.setData(x_vn, y_vn)
 
-				pts_cut = self._cut_above_plane(pts)
-				
-				UVN_h = (pts_cut - pl.p0[None, :]) @ pl.R_w
-				Uh, Nh, Vh = UVN_h[:,0], UVN_h[:,1], UVN_h[:,2]
-				for item in (self._traj2d_uv[i], self._traj2d_un[i], self._traj2d_vn[i]):
-					item.setPen(pen)
-				self._traj2d_uv[i].setData(Uh, Vh)
-				self._traj2d_un[i].setData(Vh, Nh)
-				self._traj2d_vn[i].setData(Uh, Nh)
-		else:
-			self._ensure_traj2d_pool(0)
-
-		# (C) Ball circle (current) → 2D circles in each pane
-		p_ball, r_m, is_meas = self._ball_state_world(idx)
-		if p_ball is not None and np.isfinite(r_m) and r_m > 0 and pl is not None:
-			UVN_b = (np.asarray([p_ball], float) - pl.p0[None, :]) @ pl.R_w
-			if UVN_b is not None and len(UVN_b) == 1:
-				u0, n0, v0 = float(UVN_b[0,0]), float(UVN_b[0,1]), float(UVN_b[0,2])
-				# orthographic projection of a sphere onto plane is a circle of radius r_m in UV
-				x_uv, y_uv = self._circle_poly(v0, u0, r_m, k=64)  # top-down (V,U)
-				x_un, y_un = self._circle_poly(n0, u0, r_m, k=64)  # side (N,U)
-				x_vn, y_vn = self._circle_poly(n0, v0, r_m, k=64)  # side (N,V)
-				col = (51, 230, 255, 204) if is_meas else (153, 204, 255, 153)
-				pen = pg.mkPen(*col, width=2)
-				self.ball_uv.setPen(pen); self.ball_un.setPen(pen); self.ball_vn.setPen(pen)
-				self.ball_uv.setData(x_uv, y_uv)
-				self.ball_un.setData(x_un, y_un)
-				self.ball_vn.setData(x_vn, y_vn)
+				else:
+					self.ball_uv.setData([], []); self.ball_un.setData([], []); self.ball_vn.setData([], [])
 			else:
 				self.ball_uv.setData([], []); self.ball_un.setData([], []); self.ball_vn.setData([], [])
 		else:
 			self.ball_uv.setData([], []); self.ball_un.setData([], []); self.ball_vn.setData([], [])
+
+		# Accumulate
+		if 1:
+			pl = self.data.table_plane
+			traj_hist, ball_hist = self._collect_histories_until(idx)
+			if self.accumulate_traj and pl is not None:
+				# ---------- Trajectories (chronological) ----------
+				Kt = min(50, len(traj_hist))
+				self._ensure_traj2d_pool(Kt)
+				ts_traj = [ts for (_, ts) in traj_hist]
+				alphas_t = self._time_fader(ts_traj, a_min=0.15, a_max=0.7)
+
+				for i in range(Kt):
+					pts_local, _ts = traj_hist[i]
+					if pts_local is None or len(pts_local) < 2:
+						self._traj2d_uv[i].setData([], [])
+						self._traj2d_un[i].setData([], [])
+						self._traj2d_vn[i].setData([], [])
+						continue
+					U, N, V = pts_local[:,0], pts_local[:,1], pts_local[:,2]
+					a = int(float(alphas_t[i]) * 255)
+					pen = pg.mkPen(0, 255, 255, a, width=1)
+					for item in (self._traj2d_uv[i], self._traj2d_un[i], self._traj2d_vn[i]):
+						item.setPen(pen)
+					self._traj2d_uv[i].setData(U, V)
+					self._traj2d_un[i].setData(U, N)
+					self._traj2d_vn[i].setData(V, N)
+			else:
+				self._ensure_traj2d_pool(0)
+
+			# ---------- Balls (chronological) ----------
+			if self.accumulate_balls and pl is not None:
+				Kb = min(80, len(ball_hist))
+				self._ensure_ball2d_pool(Kb)
+				ts_balls = [ts for (_, _, _, ts) in ball_hist]
+				alphas_b = self._time_fader(ts_balls, a_min=0.15, a_max=0.6)
+
+				for i in range(Kb):
+					p_loc, r_old, was_meas, _ts = ball_hist[i]
+					if p_loc is None or not np.isfinite(r_old) or r_old <= 0:
+						self._ball2d_uv[i].setData([], [])
+						self._ball2d_un[i].setData([], [])
+						self._ball2d_vn[i].setData([], [])
+						continue
+
+					u0, n0, v0 = float(p_loc[0]), float(p_loc[1]), float(p_loc[2])
+					a = int(float(alphas_b[i]) * 255)
+					col = (230, 230, 255, a) if was_meas else (255, 100, 100, a)
+					pen = pg.mkPen(*col, width=2)
+
+					x_uv, y_uv = self._circle_poly(u0, v0, r_old, k=64)
+					x_un, y_un = self._circle_poly(u0, n0, r_old, k=64)
+					x_vn, y_vn = self._circle_poly(v0, n0, r_old, k=64)
+
+					self._ball2d_uv[i].setPen(pen); self._ball2d_un[i].setPen(pen); self._ball2d_vn[i].setPen(pen)
+					self._ball2d_uv[i].setData(x_uv, y_uv)
+					self._ball2d_un[i].setData(x_un, y_un)
+					self._ball2d_vn[i].setData(x_vn, y_vn)
+			else:
+				self._ensure_ball2d_pool(0)
 
 		# Optional: center the UV/UN/VN views when tracking centers the 3D camera
 		if self.chk_track.isChecked() and p_ball is not None and pl is not None:
@@ -1285,7 +1349,7 @@ class ReviewWizard(QtWidgets.QWidget):
 			UVN_b = (np.asarray([p_ball], float) - pl.p0[None, :]) @ pl.R_w
 			if UVN_b is not None and len(UVN_b) == 1:
 				u0, n0, v0 = float(UVN_b[0,0]), float(UVN_b[0,1]), float(UVN_b[0,2])
-				for vb, x, y in ((self.plot_uv, v0, u0), (self.plot_un, n0, u0), (self.plot_vn, n0, v0)):
+				for vb, x, y in ((self.plot_uv, u0, v0), (self.plot_un, u0, n0), (self.plot_vn, v0, n0)):
 					try:
 						r = vb.viewRange()
 						w = r[0][1]-r[0][0]; h = r[1][1]-r[1][0]
@@ -1340,7 +1404,7 @@ class ReviewWizard(QtWidgets.QWidget):
 			rgba[inside_full,:3] = [0.2, 1.0, 0.2]
 
 		elif mode == "Ball Points":
-			p_ball, r_m, is_meas = self._ball_state_world(idx)
+			p_ball, r_m, is_meas = self._ball_state_world(idx, True)
 			p_ball_local = (p_ball - self.data.table_plane.p0[None,:]) @ self.data.table_plane.R_w
 
 			if p_ball_local is not None and np.isfinite(r_m) and r_m > 0:
@@ -1359,51 +1423,57 @@ class ReviewWizard(QtWidgets.QWidget):
 
 		self.gl_cloud.setData(pos=P, color=rgba)
 
-		# 3D path
+		# ---- Chronological histories up to idx ----
+		traj_hist, ball_hist = self._collect_histories_until(idx)
+
+		# 3D path (current) stays as you have it:
 		if self.chk_path.isChecked():
-			traj = self._ekf_traj_world(idx, True)
-			if traj is not None and traj.size:
-				traj = self._cut_above_plane(traj)
-				self.gl_path.setData(pos=traj.astype(float), color=(0.3, 1.0, 1.0, 0.9), width=2.0)
+			traj_cur = self._ekf_traj_world(idx, local=True)
+			if traj_cur is not None and traj_cur.size:
+				traj_cur = self._cut_above_plane(traj_cur, local_coords=True)
+				self.gl_path.setData(pos=traj_cur.astype(float), color=(0.3, 1.0, 1.0, 0.9), width=2.0)
 			else:
 				self.gl_path.setData(pos=np.zeros((0,3)))
 
-			# Onion-skin previous trajectories
-			if self.accumulate_enabled and self._hist_traj3d:
-				# we will display up to K most-recent previous trajs (exclude current push)
-				hist = self._hist_traj3d[:-1] if len(self._hist_traj3d) > 0 else []
-				K = min(30, len(hist))
-				show = hist[-K:]      
+			# Chronological onion-skin (excluding current index to avoid double-draw)
+			if self.accumulate_traj:
+				# keep only those strictly before current ts (optional)
+				ts_list = [ts for (_, ts) in traj_hist]
+				# draw up to the penultimate element; latest is "current" above
+				K = len(traj_hist) - (1 if traj_hist else 0)
+				K = max(0, min(50, K))
 				self._ensure_traj_pool(K)
-				# fade older further (front = newest)
-				for i, pts in enumerate(reversed(show)):
-					t = i / max(1, K-1)
-					alpha = 0.15 + 0.55*(1.0 - t) 
-					pts_cut = self._cut_above_plane(pts)
-					self._set_traj_item(self._traj_items[i], pts_cut, alpha)
+				if K > 0:
+					alphas = self._time_fader(ts_list[:K], a_min=0.15, a_max=0.7)
+					for i in range(K):
+						pts, _ts = traj_hist[i]
+						pts = self._cut_above_plane(pts, local_coords=True)
+						alpha = float(alphas[i])
+						self._set_traj_item(self._traj_items[i], pts, alpha)
 			else:
 				self._ensure_traj_pool(0)
 		else:
 			self._ensure_traj_pool(0)
 
-		# --- Ball spheres: current + accumulate ---
+		# --- Ball spheres: current + chronological history ---
 		if self.chk_draw_balls.isChecked():
-			p_ball, r_m, is_meas = self._ball_state_world(idx)
-			if p_ball is not None:
-				p_ball_local = (p_ball - self.data.table_plane.p0) @ self.data.table_plane.R_w
-				if p_ball_local is not None and np.isfinite(r_m) and r_m > 0:
-					self._draw_ball_sphere(p_ball_local, r_m, (0.2,0.9,1.0,0.8) if is_meas else (0.6,0.8,1.0,0.6))
+			# current
+			p_ball, r_m, is_meas = self._ball_state_world(idx, True)
+			if p_ball is not None and np.isfinite(r_m) and r_m > 0:
+				p_ball_local = (np.asarray(p_ball, float) - self.data.table_plane.p0) @ self.data.table_plane.R_w
+				self._draw_ball_sphere(p_ball_local, r_m, (0.2,0.9,1.0,0.9) if is_meas else (0.6,0.8,1.0,0.7))
 
-			if self.accumulate_enabled and self._hist_balls:
-				# draw older spheres with decreasing alpha
-				n = len(self._hist_balls)
-				for i, (p_old, r_old, was_meas) in enumerate(self._hist_balls[:-1]):
-					t = i / max(1, n-1)
-					a = 0.15 + 0.35*(1.0 - t)   # 0.5→0.15 fade
-					col = (0.2,0.9,1.0,a) if was_meas else (0.6,0.8,1.0,a)
-					self._draw_ball_sphere(p_old, r_old, col)
+			# chronological history (exclude current idx if present as last)
+			if self.accumulate_balls and ball_hist:
+				# Build alphas on timestamps
+				ts_list = [ts for (_, _, _, ts) in ball_hist]
+				alphas = self._time_fader(ts_list, a_min=0.15, a_max=0.6)
+				for (p_loc, r_old, was_meas, ts), a in zip(ball_hist, alphas):
+					# skip the very last if it's same as current ts (optional)
+					col = (0.2,0.9,1.0, a) if was_meas else (0.6,0.8,1.0, a)
+					self._draw_ball_sphere(p_loc, r_old, col)
 		
-		p_ball, r_m, is_meas = self._ball_state_world(self.cur_idx)
+		p_ball, r_m, is_meas = self._ball_state_world(self.cur_idx, True)
 		if p_ball is not None:
 			p_ball_local = (p_ball - self.data.table_plane.p0) @ self.data.table_plane.R_w
 			if self.chk_track.isChecked():
@@ -1413,8 +1483,9 @@ class ReviewWizard(QtWidgets.QWidget):
 		else: 
 			p_ball_local = None
 			# self._center_camera_on([0,0,0])
-		traj3d = self._ekf_traj_world(self.cur_idx, True)
-		if traj3d is not None: traj3d = self._cut_above_plane(traj3d)
+		traj3d = self._ekf_traj_world(self.cur_idx, True)  # Get local UVN coordinates
+		if traj3d is not None: 
+			traj3d = self._cut_above_plane(traj3d, local_coords=True)
 		self._push_hist((p_ball_local, r_m, is_meas), traj3d)
 
 		return P
@@ -1431,47 +1502,57 @@ class ReviewWizard(QtWidgets.QWidget):
 		except Exception:
 			pass
 
+	def _collect_histories_until(self, idx: int):
+		pl = self.data.table_plane
+		if pl is None:
+			return [], []
 
+		R = pl.R_w
+		p0 = np.asarray(pl.p0, float).reshape(1, 3)
+
+		traj_hist = []
+		ball_hist = []
+
+		# walk from start → idx so the output is strictly chronological
+		for i in range(max(0, idx + 1)):
+			m = self._meta_at(i) or {}
+			ts = float(m.get("ts") or 0.0)
+
+			# ---- trajectory at i (if available) ----
+			# Use *your* function so it matches the 3D logic (local=True for 3D, but we’ll store local here)
+			traj = self._ekf_traj_world(i, local=True)
+			if traj is not None and traj.size >= 2:
+				# keep only above the plane like in 3D
+				traj = self._cut_above_plane(traj, local_coords=True)
+				if traj is not None and traj.size >= 2:
+					traj_hist.append((traj.astype(float), ts))
+
+			# ---- ball at i (if available) ----
+			p_ball_w, r_m, is_meas = self._ball_state_world(i, True)
+			if p_ball_w is not None and np.isfinite(r_m) and r_m > 0:
+				# convert world→local [U,N,V] exactly like 3D does
+				p_local = (np.asarray(p_ball_w, float).reshape(1,3) - p0) @ R    # (1,3)
+				ball_hist.append((p_local.reshape(3), float(r_m), bool(is_meas), ts))
+
+		return traj_hist, ball_hist
+
+	def _time_fader(self, ts_list, a_min=0.15, a_max=0.65):
+		if not ts_list:
+			return []
+		t0 = float(ts_list[0])
+		t1 = float(ts_list[-1])
+		span = max(1e-6, t1 - t0)
+		alphas = []
+		for t in ts_list:
+			u = (float(t) - t0) / span  # 0..1
+			alphas.append(a_min + u * (a_max - a_min))
+		return alphas
 	# ---------------- Utilities ----------------
 	def _meta_at(self, idx: int) -> Optional[Dict]:
 		if not self.data.meta:
 			return None
 		i = max(0, min(idx, len(self.data.meta)-1))
 		return self.data.meta[i]
-
-	def _get_path_segment_up_to(self, idx: int) -> Optional[List[List[float]]]:
-		"""Return list of 3D points (world) representing predicted/measured path up to idx.
-		Supports two meta layouts:
-		1) Per-frame key 'pred_world' = [x,y,z] (single point per frame)
-		2) Global key in meta[0]: 'predicted_path' = Nx3 list
-		"""
-		if not self.data.meta:
-			return None
-		# Global path
-		g = self.data.meta[0].get("predicted_path")
-		if isinstance(g, list) and len(g) and isinstance(g[0], (list, tuple)):
-			N = min(idx+1, len(g)) if self.chk_accum.isChecked() else 1
-			return g[:N]
-		# Accumulate per-frame
-		pts = []
-		N = idx+1 if self.chk_accum.isChecked() else 1
-		j0 = 0 if self.chk_accum.isChecked() else idx
-		for j in range(j0, min(len(self.data.meta), idx+1)):
-			m = self.data.meta[j]
-			p = m.get("pred_world") or m.get("ball_world")
-			if p is not None:
-				pts.append([float(p[0]), float(p[1]), float(p[2])])
-		return pts
-
-	def _clear_ball_ghosts(self):
-		if not hasattr(self, "_gl_ball_ghosts"):
-			self._gl_ball_ghosts = []
-		for it in self._gl_ball_ghosts:
-			try:
-				self.gl_view.removeItem(it)
-			except Exception:
-				pass
-		self._gl_ball_ghosts.clear()
 
 	def _unit_sphere_mesh(self):
 		if not hasattr(self, "_sphere_mesh"):
@@ -1524,7 +1605,7 @@ class ReviewWizard(QtWidgets.QWidget):
 	
 	# --- BALL/TRAJ HELPERS ---
 
-	def _ball_state_world(self, idx: int):
+	def _ball_state_world(self, idx: int, global_r=False):
 		"""
 		Returns (p_world[3], r_m, is_measured:bool) or (None, None, False).
 		Uses: meas_xyz (preferred) OR ekf_pred OR first of trajectory_px (3D).
@@ -1554,6 +1635,7 @@ class ReviewWizard(QtWidgets.QWidget):
 		r_m = m.get("meas_r", 0.5)
 		if r_m is None: r_m = 0.008
 		else: r_m /= 1000
+		if global_r: r_m = 0.02
 		return p, float(r_m), bool(is_meas)
 
 	def _ekf_traj_world(self, idx: int, local=False):
@@ -1568,11 +1650,27 @@ class ReviewWizard(QtWidgets.QWidget):
 				pass
 		return None
 
-	def _cut_above_plane(self, P: np.ndarray) -> np.ndarray:
+	def _cut_above_plane(self, P: np.ndarray, local_coords=False) -> np.ndarray:
+		"""
+		Filter points above the table plane.
+		If local_coords=True, P is in UVN format where N (index 1) is height above plane.
+		If local_coords=False, P is in world coordinates and we check world Y.
+		"""
 		pl = self.data.table_plane
 		if pl is None or P is None or P.size == 0:
 			return np.zeros((0,3), float)
-		keep = P[:,1] >= 0.0
+		
+		if local_coords:
+			# P is in UVN format: U, N, V where N is height above plane
+			keep = P[:,1] >= 0.0
+		else:
+			# P is in world coordinates - check if above plane
+			# Plane equation: n·(p - p0) >= 0
+			n = np.asarray(pl.n, float)
+			n = n / np.linalg.norm(n)
+			height = np.dot(P - pl.p0[None,:], n)
+			keep = height >= 0.0
+		
 		return P[keep]
 
 	def _circle_poly(self, cx: float, cy: float, r: float, k: int = 64):
@@ -1586,20 +1684,36 @@ class ReviewWizard(QtWidgets.QWidget):
 		x = np.r_[x, np.nan]; y = np.r_[y, np.nan]
 		return x, y
 
-	def _ensure_traj2d_pool(self, K: int):
-		"""Make sure onion-skin pools for 2D have K items."""
-		def grow(lst, view):
-			while len(lst) < K:
-				# fade will be applied later; start with a thin pen
-				item = pg.PlotDataItem(pen=pg.mkPen(0,255,255,100, width=1))
-				view.addItem(item); lst.append(item)
-			# trim extras
-			while len(lst) > K:
-				it = lst.pop(0)
-				view.removeItem(it)
-		grow(self._traj2d_uv, self.plot_uv)
-		grow(self._traj2d_un, self.plot_un)
-		grow(self._traj2d_vn, self.plot_vn)
+	def _ensure_traj2d_pool(self, k: int):
+		# grow or shrink pools to size k in each pane
+		def grow(pool, view):
+			item = pg.PlotDataItem(pen=pg.mkPen(0, 255, 255, 128, width=1))
+			view.addItem(item)
+			pool.append(item)
+
+		for pool, view in ((self._traj2d_uv, self.plot_uv),
+						(self._traj2d_un, self.plot_un),
+						(self._traj2d_vn, self.plot_vn)):
+			while len(pool) < k: grow(pool, view)
+			while len(pool) > k:
+				it = pool.pop()
+				try: view.removeItem(it)
+				except Exception: pass
+
+	def _ensure_ball2d_pool(self, k: int):
+		def grow(pool, view):
+			item = pg.PlotDataItem(pen=pg.mkPen(64, 204, 255, 120, width=2))
+			view.addItem(item)
+			pool.append(item)
+
+		for pool, view in ((self._ball2d_uv, self.plot_uv),
+						(self._ball2d_un, self.plot_un),
+						(self._ball2d_vn, self.plot_vn)):
+			while len(pool) < k: grow(pool, view)
+			while len(pool) > k:
+				it = pool.pop()
+				try: view.removeItem(it)
+				except Exception: pass
 
 
 def _first_valid_3d(arr_like) -> np.ndarray | None:

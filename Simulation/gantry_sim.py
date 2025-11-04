@@ -191,6 +191,9 @@ class GantrySim:
 
 		self.send_arduino = False
 		self.prev_targets = deque(maxlen=200)
+		
+		# Store received intercepts for visualization (onion-skin effect)
+		self.received_intercepts = deque(maxlen=100)  # Store up to 100 recent intercepts
 
 		self.belt_ofs = {
 			'top_l':0.0, 'top_r':0.0, 'bot':0.0,
@@ -743,6 +746,15 @@ class GantrySim:
 		if self.authority == "LIVE":
 			itc = self.itc_sub.try_get()
 			if itc:
+				# Store intercept for visualization
+				self.received_intercepts.append({
+					'x': itc.x_mm,
+					'y': itc.y_mm,
+					't_hit': itc.t_hit_s,
+					'ts': itc.ts,
+					'source': itc.source
+				})
+				
 				# Recompute plan using the shared planner and time-align to intercept
 				# (arrive at intercept after itc.t_hit_s seconds from now)
 				self.plan_smart(itc.x_mm, itc.y_mm, 0.0, 0.0, t_hit_s=itc.t_hit_s)
@@ -1050,6 +1062,11 @@ def build_sim_canvas(sim: GantrySim, get_smart_vx, get_smart_vy, get_show_trace)
 
 	# Intercept marker (red→green after T_int)
 	(intercept_dot,) = ax.plot([], [], marker='x', markersize=8, color='red', zorder=11)
+	
+	# Received intercepts history (onion-skin effect)
+	received_intercepts_scatter = ax.scatter([], [], s=50, c='red', marker='o', 
+											  alpha=0.6, edgecolors='darkred', 
+											  linewidths=1.5, zorder=10, label='Received Targets')
 
 	hud = ax.text(0.1, -0.1, "", transform=ax.transAxes, va='top', ha='left',
               fontsize=10, fontweight="bold", color=FG_LIGHT, clip_on=False)
@@ -1485,8 +1502,33 @@ def build_sim_canvas(sim: GantrySim, get_smart_vx, get_smart_vy, get_show_trace)
 
 		if auth == "LIVE":
 			spd_txt.set_text("LIVE: mirroring physical system")
+			
+			# Draw received intercepts (onion-skin effect)
+			with sim.lock:
+				intercepts = list(sim.received_intercepts)
+			
+			if intercepts:
+				# Extract x, y coordinates
+				xs_itc = [itc['x'] for itc in intercepts]
+				ys_itc = [itc['y'] for itc in intercepts]
+				
+				# Create fading alpha based on age (newer = more opaque)
+				num_intercepts = len(intercepts)
+				alphas = np.linspace(0.2, 0.8, num_intercepts)
+				
+				# Update scatter plot with fading effect
+				received_intercepts_scatter.set_offsets(np.column_stack([xs_itc, ys_itc]))
+				received_intercepts_scatter.set_alpha(alphas[-1])  # Use last alpha for most recent
+				
+				# Create size gradient (newer = larger)
+				sizes = np.linspace(30, 60, num_intercepts)
+				received_intercepts_scatter.set_sizes(sizes)
+			else:
+				received_intercepts_scatter.set_offsets(np.empty((0, 2)))
 		else:
 			spd_txt.set_text(f"Mode: {mode}")
+			# Clear intercepts when not in LIVE mode
+			received_intercepts_scatter.set_offsets(np.empty((0, 2)))
 		hud.set_text(f"Target: ({tx:.1f}, {ty:.1f})  |  Pos: ({x:.1f}, {y:.1f})")
 
 		if not sim.performance_mode:

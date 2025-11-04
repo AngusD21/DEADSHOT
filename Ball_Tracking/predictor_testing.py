@@ -39,9 +39,27 @@ PREDICTOR_CONFIGS = {
 
 # EKF/KF tuning parameters (matching DEADSHOT.py)
 Q_POS = 1e-4
-Q_VEL = 3e-2
-R_XYZ = (3e-4, 3e-4, 1.0e-3)
-BETA_DRAG = 0.02
+# Q_VEL = 0.05
+# R_XYZ = (3e-4, 3e-4, 1.0e-3)
+R_XYZ       = (1e-2, 1e-2, 3e-3) 
+Q_VEL = 0.2
+BETA_DRAG = 0.0355
+
+# EKF tuning
+EKF_DT = 1/90.0
+Q_POS       = 1e-4
+
+# If no-drag undershoots:
+Q_VEL = 5e-2   # Increase - let velocity adapt faster
+# If predictions are jittery:
+Q_VEL = 1e-2   # Decrease - smoother predictions
+R_XYZ       = (3e-4, 3e-4, 3e-3) 
+#If filter is too slow to respond:
+R_XYZ = (1e-4, 1e-4, 5e-4)  # Trust measurements more
+#If filter is too jittery:
+# R_XYZ = (5e-4, 5e-4, 2e-3)  # Trust measurements less
+
+GATE_ALPHA  = None 
 
 
 class PredictorTestTab(QtWidgets.QWidget):
@@ -61,11 +79,12 @@ class PredictorTestTab(QtWidgets.QWidget):
 		self._init_ui()
 		
 	def _init_ui(self):
-		"""Initialize the UI layout - just the left panel plots."""
-		layout = QtWidgets.QVBoxLayout(self)
-		layout.setContentsMargins(0, 0, 0, 0)
+		"""Initialize the UI layout - large square plot on left, thin vertical plot on right."""
+		main_layout = QtWidgets.QHBoxLayout(self)
+		main_layout.setContentsMargins(0, 0, 0, 0)
+		main_layout.setSpacing(5)
 		
-		# UV Plane heatmap (top-down view in plane coordinates)
+		# LEFT: UV Plane heatmap (top-down view in plane coordinates) - LARGE SQUARE
 		heatmap_group = QtWidgets.QGroupBox("UV Plane - Interception Points (Top-Down)")
 		heatmap_layout = QtWidgets.QVBoxLayout(heatmap_group)
 		
@@ -115,17 +134,17 @@ class PredictorTestTab(QtWidgets.QWidget):
 			self.predictor_lines[pred_id] = line
 		
 		heatmap_layout.addWidget(self.plane_plot)
-		layout.addWidget(heatmap_group, stretch=1)
+		main_layout.addWidget(heatmap_group, stretch=3)  # Large square plot gets more stretch
 		
-		# Distance plot
+		# RIGHT: Distance plot - THIN VERTICAL with iterations starting at 0 on top left
 		distance_group = QtWidgets.QGroupBox("Distance from True Intercept")
 		distance_layout = QtWidgets.QVBoxLayout(distance_group)
 		
 		self.distance_plot = pg.PlotWidget()
-		self.distance_plot.setLabel('bottom', 'Iteration')
-		self.distance_plot.setLabel('left', 'Distance (m)')
+		self.distance_plot.setLabel('left', 'Iteration')  # Swapped: iteration is now vertical
+		self.distance_plot.setLabel('bottom', 'Distance (m)')  # Distance is now horizontal
 		self.distance_plot.showGrid(x=True, y=True, alpha=0.3)
-		self.distance_plot.addLegend()
+		self.distance_plot.invertY()  # Invert Y-axis so iteration 0 is at top
 		
 		# Line plots for each predictor
 		self.distance_curves = {}
@@ -141,7 +160,7 @@ class PredictorTestTab(QtWidgets.QWidget):
 			self.distance_curves[pred_id] = curve
 		
 		distance_layout.addWidget(self.distance_plot)
-		layout.addWidget(distance_group, stretch=1)
+		main_layout.addWidget(distance_group, stretch=1)  # Thin vertical plot gets less stretch
 		
 		# Draw plane boundary and projected points
 		self._update_visualizations()
@@ -153,7 +172,10 @@ class PredictorTestTab(QtWidgets.QWidget):
 		
 		# Draw current ball if we have data
 		if self.wizard and self.wizard.data:
-			self._draw_current_ball()
+			if hasattr(self, 'controls_panel') and hasattr(self.controls_panel, 'chk_show_ball'):
+				if self.controls_panel.chk_show_ball.isChecked():
+					print('Checked')
+					self._draw_current_ball()
 	
 	def _world_to_uv(self, p_world):
 		"""Convert world coordinates to UV (plane-local) coordinates."""
@@ -173,7 +195,7 @@ class PredictorTestTab(QtWidgets.QWidget):
 			R = np.stack([u, n, v], axis=0)  # Rows are [u, n, v]
 		
 		# Transform to local coordinates
-		p_local = R @ (p_world - p0)
+		p_local = (p_world - p0) @ R
 		
 		# Return [u, v] (ignore n which is height above plane)
 		return np.array([p_local[0], p_local[2]])
@@ -255,24 +277,24 @@ class PredictorTestTab(QtWidgets.QWidget):
 			# Clear marker if no ball
 			if hasattr(self, 'current_ball_marker'):
 				self.current_ball_marker.clear()
-			return
+		else:
 		
-		# Convert to UV coordinates
-		uv = self._world_to_uv(p_world)
-		if uv is None:
-			return
-		
-		# Create or update ball marker
-		if not hasattr(self, 'current_ball_marker'):
-			self.current_ball_marker = pg.ScatterPlotItem(
-				size=12,
-				pen=pg.mkPen('y', width=0),
-				brush=pg.mkBrush(255, 255, 255, 150),
-				symbol='o'
-			)
-			self.plane_plot.addItem(self.current_ball_marker)
-		
-		self.current_ball_marker.setData([uv[0]], [uv[1]])
+			# Convert to UV coordinates
+			uv = self._world_to_uv(p_world)
+			if uv is None:
+				return
+			
+			# Create or update ball marker
+			if not hasattr(self, 'current_ball_marker'):
+				self.current_ball_marker = pg.ScatterPlotItem(
+					size=12,
+					pen=pg.mkPen('y', width=0),
+					brush=pg.mkBrush(255, 255, 255, 150),
+					symbol='o'
+				)
+				self.plane_plot.addItem(self.current_ball_marker)
+			
+			self.current_ball_marker.setData([uv[0]], [uv[1]])
 
 		depth_u16 = self.wizard.data.depth_frames[idx]
 		intr  = self.wizard.data.intrinsics
@@ -328,13 +350,11 @@ class PredictorTestTab(QtWidgets.QWidget):
 			# Update display in controls panel
 			if hasattr(self, 'controls_panel'):
 				self.controls_panel.intercept_display.setText(
-					f"U: {u:.3f} m\nV: {v:.3f} m\n(Plane coords)"
+					f"U: {u:.3f} m, V: {v:.3f} m"
 				)
 			
 			# Update marker
 			self.true_intercept_marker.setData([u], [v])
-			
-			print(f"True intercept set to UV: [{u:.3f}, {v:.3f}]")
 	
 	def _on_predictor_toggled(self, pred_id, state):
 		"""Handle predictor enable/disable."""
@@ -399,11 +419,12 @@ class PredictorTestTab(QtWidgets.QWidget):
 		
 		# KF-Drag (Linear drag)
 		if PREDICTOR_CONFIGS['KF-Drag']['enabled']:
-			gamma = 0.5  # Linear drag coefficient
+			gamma = 0.8  # Linear drag coefficient
 			self.predictors['KF-Drag'] = KalmanFilter3D(g=g_vec, gamma=gamma, Q_pos=Q_POS, Q_vel=Q_VEL, R_xyz=R_XYZ)
 		
 		# EKF (Quadratic drag)
 		if PREDICTOR_CONFIGS['EKF']['enabled']:
+			BETA_DRAG = 0.1
 			self.predictors['EKF'] = EKF3DDrag(g=g_vec, beta_drag=BETA_DRAG, Q_pos=Q_POS, Q_vel=Q_VEL, R_xyz=R_XYZ)
 		
 		print(f"Initialized {len(self.predictors)} predictors: {list(self.predictors.keys())}")
@@ -451,17 +472,32 @@ class PredictorTestTab(QtWidgets.QWidget):
 		"""Execute the test by feeding detections to predictors."""
 		meta_list = self.wizard.data.meta
 		
-		# Extract detections with timestamps
+		# Determine initialization mode
+		init_immediately = True
+		if hasattr(self, 'controls_panel') and hasattr(self.controls_panel, 'chk_init_mode'):
+			init_immediately = self.controls_panel.chk_init_mode.isChecked()
+		
+		# Extract detections with timestamps and states
 		detections = []
+		tracking_start_idx = None
 		for i, meta in enumerate(meta_list):
 			meas_xyz = meta.get('meas_xyz')
 			timestamp = meta.get('timestamp')
+			state = meta.get('state', 'IDLE')  # Get tracking state if available
+			
 			if meas_xyz is not None:
-				detections.append({
+				detection_data = {
 					'index': i,
+					'frame_idx': i,  # Store the actual frame index
 					'position': np.array(meas_xyz, dtype=float),
-					'timestamp': timestamp if timestamp is not None else i * 0.0111  # ~90 Hz
-				})
+					'timestamp': timestamp if timestamp is not None else i * 0.0111,  # ~90 Hz
+					'state': state
+				}
+				detections.append(detection_data)
+				
+				# Find the transition to TRACKING state
+				if tracking_start_idx is None and state == 'TRACKING':
+					tracking_start_idx = len(detections) - 1
 		
 		if len(detections) < 3:
 			QtWidgets.QMessageBox.warning(
@@ -476,18 +512,32 @@ class PredictorTestTab(QtWidgets.QWidget):
 		print(f"Running test with {len(detections)} detections")
 		print(f"Time range: {detections[0]['timestamp']:.3f} to {detections[-1]['timestamp']:.3f}")
 		
-		# Initialize all predictors with first few observations
-		init_obs = [(det['timestamp'], det['position']) for det in detections[:min(3, len(detections))]]
+		# Determine initialization point
+		if init_immediately or tracking_start_idx is None:
+			# Initialize with first 3 detections
+			init_start = 0
+			init_count = min(3, len(detections))
+			print(f"Initializing immediately with first {init_count} detections")
+		else:
+			# Initialize when TRACKING starts
+			init_start = tracking_start_idx
+			init_count = min(3, len(detections) - tracking_start_idx)
+			print(f"Initializing at TRACKING transition (detection {tracking_start_idx}, frame {detections[tracking_start_idx]['frame_idx']})")
+		
+		# Initialize all predictors
+		init_obs = [(detections[i]['timestamp'], detections[i]['position']) 
+					for i in range(init_start, init_start + init_count)]
 		for pred_id, predictor in self.predictors.items():
 			predictor.initialize(init_obs)
 			print(f"{pred_id} initialized with {len(init_obs)} observations")
 		
 		# Process remaining detections
 		total = len(detections)
-		for iteration in range(len(init_obs), total):
+		for iteration in range(init_start + init_count, total):
 			det = detections[iteration]
 			pos = det['position']
 			t = det['timestamp']
+			frame_idx = det['frame_idx']  # Use actual frame index
 			
 			# Update each predictor
 			for pred_id, predictor in self.predictors.items():
@@ -508,9 +558,10 @@ class PredictorTestTab(QtWidgets.QWidget):
 						# Calculate distance from true intercept (in UV space)
 						distance = np.linalg.norm(intercept_uv - self.true_intercept)
 						
-						# Store result
+						# Store result with FRAME index, not iteration
 						self.test_results[pred_id].append({
 							'iteration': iteration,
+							'frame_idx': frame_idx,  # Store frame index for scrubber sync
 							'point_uv': intercept_uv.copy(),
 							'point_world': intercept_point_world.copy(),
 							'distance': distance
@@ -568,15 +619,33 @@ class PredictorTestTab(QtWidgets.QWidget):
 		return None
 	
 	def _update_plots(self):
-		"""Update all plots with test results."""
+		"""Update all plots with test results, filtered by current scrub index."""
+		# Get current scrub index if available
+		current_idx = None
+		if hasattr(self.wizard, 'cur_idx'):
+			current_idx = self.wizard.cur_idx
+		
 		for pred_id, results in self.test_results.items():
 			if not results:
 				continue
-				
+			
+			# Filter results up to current FRAME index (not iteration)
+			if current_idx is not None:
+				filtered_results = [r for r in results if r['frame_idx'] <= current_idx]
+			else:
+				filtered_results = results
+			
+			if not filtered_results:
+				# Clear the plots for this predictor
+				self.predictor_scatters[pred_id].clear()
+				self.predictor_lines[pred_id].clear()
+				self.distance_curves[pred_id].clear()
+				continue
+			
 			# Extract data (UV coordinates)
-			points_uv = np.array([r['point_uv'] for r in results])
-			iterations = np.array([r['iteration'] for r in results])
-			distances = np.array([r['distance'] for r in results])
+			points_uv = np.array([r['point_uv'] for r in filtered_results])
+			iterations = np.array([r['iteration'] for r in filtered_results])
+			distances = np.array([r['distance'] for r in filtered_results])
 			
 			# Update UV plane scatter
 			u_coords = points_uv[:, 0]
@@ -594,8 +663,8 @@ class PredictorTestTab(QtWidgets.QWidget):
 			# Update line
 			self.predictor_lines[pred_id].setData(u_coords, v_coords)
 			
-			# Update distance plot
-			self.distance_curves[pred_id].setData(iterations, distances)
+			# Update distance plot (swap x and y for vertical orientation)
+			self.distance_curves[pred_id].setData(distances, iterations)
 	
 	def _update_summary(self):
 		"""Update the results summary text."""
@@ -627,6 +696,13 @@ class PredictorTestTab(QtWidgets.QWidget):
 			summary += f"  Total: {len(results)}\n\n"
 		
 		self.controls_panel.summary_text.setPlainText(summary)
+	
+	def _clear_ball_visualization(self):
+		"""Clear the ball marker and point cloud from the UV plot."""
+		if hasattr(self, 'current_ball_marker'):
+			self.current_ball_marker.clear()
+		if hasattr(self, 'sp_uv'):
+			self.sp_uv.clear()
 	
 	def _save_plots(self):
 		"""Save plots as images."""
@@ -708,16 +784,33 @@ class PredictorControlsPanel(QtWidgets.QWidget):
 		control_layout = QtWidgets.QVBoxLayout(control_group)
 		control_layout.setSpacing(6)
 		
+		# Initialization mode checkbox
+		self.chk_init_mode = QtWidgets.QCheckBox("Initialize from first detection")
+		self.chk_init_mode.setChecked(True)
+		self.chk_init_mode.setToolTip(
+			"When checked: Initialize predictors with first 3 detections\n"
+			"When unchecked: Initialize when state transitions to TRACKING (matches real implementation)"
+		)
+		control_layout.addWidget(self.chk_init_mode)
+
+		# Show ball
+		self.chk_show_ball = QtWidgets.QCheckBox("Show Ball")
+		self.chk_show_ball.setChecked(True)
+		control_layout.addWidget(self.chk_show_ball)
+		self.chk_show_ball.stateChanged.connect(self._on_show_ball_toggled)
+		
 		# True intercept display
+		intercept_box = QtWidgets.QHBoxLayout()
 		intercept_label = QtWidgets.QLabel("True Intercept Point:")
 		intercept_label.setStyleSheet("font-weight: bold;")
-		control_layout.addWidget(intercept_label)
+		intercept_box.addWidget(intercept_label)
 		
-		self.intercept_display = QtWidgets.QLabel("Not set\n(double-click on UV plane)")
+		self.intercept_display = QtWidgets.QLabel("Please select.")
 		self.intercept_display.setWordWrap(True)
 		self.intercept_display.setStyleSheet("padding: 5px; background: #2a2a2a; border-radius: 3px;")
-		control_layout.addWidget(self.intercept_display)
-		
+		intercept_box.addWidget(self.intercept_display)
+		control_layout.addLayout(intercept_box)
+
 		# Run button
 		self.run_btn = QtWidgets.QPushButton("Run Test")
 		self.run_btn.setStyleSheet("padding: 10px; font-weight: bold;")
@@ -756,6 +849,12 @@ class PredictorControlsPanel(QtWidgets.QWidget):
 		
 		layout.addStretch()
 
+	def _on_show_ball_toggled(self, state):
+		"""Handle show ball checkbox toggle."""
+		if state == QtCore.Qt.Checked:
+			self.test_tab._draw_current_ball()
+		else:
+			self.test_tab._clear_ball_visualization()
 
 def integrate_predictor_test_with_wizard(wizard):
 	"""
@@ -781,8 +880,15 @@ def integrate_predictor_test_with_wizard(wizard):
 	# Add the tab to tabs widget
 	wizard.tabs.addTab(wizard.predictor_test_tab, "Predictor Test")
 	
-	# Connect scrubber to update visualizations
+	# Connect scrubber to update visualizations AND plots
 	if hasattr(wizard, 'scrub'):
-		wizard.scrub.valueChanged.connect(wizard.predictor_test_tab._draw_current_ball)
+		def update_on_scrub():
+			if wizard.predictor_test_tab.controls_panel.chk_show_ball.isChecked():
+				wizard.predictor_test_tab._draw_current_ball()
+			else:
+				wizard.predictor_test_tab._clear_ball_visualization()
+			wizard.predictor_test_tab._update_plots()
+		
+		wizard.scrub.valueChanged.connect(update_on_scrub)
 	
 	print("Predictor test tab integrated")

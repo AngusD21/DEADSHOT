@@ -481,7 +481,7 @@ class BallisticLSQ:
     """Least-squares ballistic predictor: p(t) = p0 + v0*t + 0.5*g*t^2"""
     def __init__(
         self,
-        g=(0.0, -9.81, 0.0),
+        g=(0.0, 9.81, 0.0),
         R_xyz=(5e-4, 5e-4, 1e-3),
         max_points=64,
         init_pos_var=1e-2,
