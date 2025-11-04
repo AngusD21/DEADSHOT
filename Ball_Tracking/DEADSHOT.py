@@ -13,7 +13,7 @@ import cv2
 from PyQt5 import QtCore, QtGui, QtWidgets
 import pyrealsense2 as rs
 
-from Ball_Tracking.ekf import KalmanFilter3D, EKF3DDrag, BallisticLSQ
+from Ball_Tracking.ekf import KalmanFilter3D, EKF3DDrag, BallisticLSQ, SimpleBallisticPolyfit
 from Ball_Tracking.review_wizard import ReviewWizard, ReviewCapture
 from Ball_Tracking.plane_wizard import PlaneSetupWizard, TablePlane
 from Ball_Tracking.graphics_objects import AspectImageView, BackgroundLogo, CollapsibleCard, RangeSlider, _apply_overlays, _apply_rotation, _as_np, _compute_cloud, _hstack_same_height, _map_px_for_display, _valid_frame, apply_dark_theme, make_card, bgr_np_to_qimage, _roi_colouring, qimage_to_bgr_np
@@ -57,8 +57,9 @@ R_XYZ = (1e-4, 1e-4, 5e-4)  # Trust measurements more
 GATE_ALPHA  = None 
 
 
-# IPC rate limit
-IPC_MIN_PERIOD_S = 1.0 / 30.0
+# IPC rate limit - OPTIMIZED FOR SPARSE UPDATES
+IPC_MIN_PERIOD_S = 0.05  # 20Hz max during descent (was 30Hz always)
+DESCENT_SEND_INTERVAL_S = 0.1  # Send every 100ms during descent for smooth tracking
 
 REVIEW_OUT_DIR = "captures"
 B_LOGO_PATH  = "Assets/BULLSEYE.png"
@@ -73,18 +74,7 @@ WIZARD_W = "Assets/WIZARD_W.png"
 
 # ============================================================
 
-# Distance from prediction
-'''Another difference with D415 is that its projector component is always on, whilst the projector on D435 / D435i pulses in line with exposure. You can enable a setting called Emitter Always On to keep the projector always on so that it replicates the behaviour of the D415's projector.
 
-The camera can be set for regional light operating frequencies of 50 Hz by setting the Power Line Frequency option to 50. If this does not work for you then you can set the FPS speed to the closest matching frequency to the operating frequency of the lights. The nearest FPS to 50 Hz would be 60 FPS, though it would not be an ideal match due to the 10 Hz difference.'''
-
-'''Medium Density'''
-
-'''Increasing the camera's Laser Power setting to its maximum value of '360' or using an external pattern projector with a higher power output / range can help with this.'''
-
-'''Fluorescent lights such as the ceiling strip-lights in RGB image 2 can also cause interference, as they contain hot gases that flicker at frequencies that are difficult to see with the human eye. They can be compensated for by setting the RGB option Power Line Frequency to 30, 50 or 60 (Hz) depending on what the power frequency is in your country. For example, in Europe it is typically 50, whilst North America is 60. The link below has a list of the frequencies for each country.'''
-
-'''swap camera dir'''
 # =================== Core tracking worker (QThread) ===============
 class CameraWorker(QtCore.QThread):
 	frame = QtCore.pyqtSignal(QtGui.QImage)     # live frame for display
@@ -118,9 +108,11 @@ class CameraWorker(QtCore.QThread):
 		self.fast_mode = False
 		self.enable_record = False
 
+		self.depth_to_disparity = None
+		self.disparity_to_depth = None
 		self.spatial = None
 		self.temporal = None
-		self.holes = None
+		self.hole_fill = None
 		self.rot_k = 0
 
 		# Interest region controls
@@ -166,7 +158,7 @@ class CameraWorker(QtCore.QThread):
 
 		# EKF & detection state
 		self.detector_mode = "Standard"
-		self.predictor_mode = "kf_linear"  # Options: "kf_linear", "kf_nodrag", "ekf_quadratic", "lsq"
+		self.predictor_mode = "polyfit"  # Options: "kf_linear", "kf_nodrag", "ekf_quadratic", "lsq"
 		self.tracker = None
 		self.tracker_observations = deque(maxlen=32)
 		self.validated_detection = False
@@ -177,7 +169,7 @@ class CameraWorker(QtCore.QThread):
 		self.calib_radius_px = None
 		self.calib_depth_mm = None
 
-		self.det_state = "IDLE"      	# "IDLE" | "PENDING" | "TRACKING"
+		self.det_state = "IDLE"      	# "IDLE" | "PENDING" | "ASCENDING" | "APEX" | "DESCENDING" | "INTERCEPTED"
 		self.hit_streak = 0          	# consecutive confirmed hits
 		self.miss_streak = 0         	# consecutive misses (resets on hit)
 		self.detect_started_t = 0.0  	# when we entered PENDING
@@ -200,6 +192,13 @@ class CameraWorker(QtCore.QThread):
 		self._postroll_until = 0.0
 
 		self.SEARCH_CARD = cv2.imread(SEARCH_IM)
+		
+		self.apex_reached = False
+		self.first_descent_sent = False
+		self.last_descent_send_time = 0.0
+		self.intercept_detected = False
+		self.last_z_velocity = 0.0  # Track vertical velocity to detect apex
+		self.consecutive_descent_frames = 0  # Count frames to confirm descent
 
 	# ---------- Public setters from UI ----------
 
@@ -215,6 +214,87 @@ class CameraWorker(QtCore.QThread):
 		self.status_pub.publish(send_to_arduino=self.send_to_arduino,
 								mirror_mode=self.send_to_arduino,
 								plane_w_mm=self.plane.width_m, plane_l_mm=self.plane.length_m)
+
+	def _is_in_bounds(self, x_mm, y_mm):
+		"""Check if coordinates are within the plane bounds"""
+		if self.plane is None:
+			return False
+		
+		# Plane dimensions in mm (convert from meters)
+		width_mm = self.plane.width_m * 1000.0
+		length_mm = self.plane.length_m * 1000.0
+		
+		# Check bounds (assuming origin offset of 450mm based on code)
+		# Adjust these bounds based on your actual coordinate system
+		x_min, x_max = 0.0, width_mm
+		y_min, y_max = 0.0, length_mm
+		
+		return (x_min <= x_mm <= x_max) and (y_min <= y_mm <= y_max)
+
+	
+	def _should_send_intercept(self, now):
+		"""
+		Determine if we should send an intercept update based on flight phase
+		"""
+		# Don't send if already intercepted
+		if self.intercept_detected:
+			return False
+		
+		# Send at climax or descent
+		if self.det_state not in ["DESCENDING", "CLIMAX"]:
+			return False
+		
+		# Send first descent prediction immediately
+		if not self.first_descent_sent:
+			return True
+		
+		# Then send at controlled intervals
+		time_since_last = now - self.last_descent_send_time
+		return time_since_last >= DESCENT_SEND_INTERVAL_S
+
+	def _check_for_intercept(self, now):
+
+		# Need at least 5 positions for robust validation
+		if len(self.v_hist) < 5:
+			return False
+		
+		# Transform last 5 positions to plane coordinates
+		heights = []
+		for xyz in list(self.v_hist)[-5:]:
+			plane_xyz = (xyz - self.plane.p0) @ self.plane.R_w
+			heights.append(plane_xyz[1])  # Y in plane coords = height above plane
+		
+		# Calculate height deltas between consecutive positions
+		deltas = [heights[i+1] - heights[i] for i in range(len(heights)-1)]
+		
+		# Robust phase detection using median of deltas
+		median_delta = np.median(deltas)
+		current_height = heights[-1]
+		
+		# Thresholds
+		ASCENDING_THRESH = 0.005   # 5mm upward movement
+		DESCENDING_THRESH = -0.005 # 5mm downward movement
+		INTERCEPT_HEIGHT = 0.05    # 50mm above plane
+		
+		# Determine flight phase
+		if median_delta > ASCENDING_THRESH:
+			self.flight_phase = 'ASCENDING'
+		elif median_delta < DESCENDING_THRESH:
+			if current_height < INTERCEPT_HEIGHT:
+				# Check if we're consistently descending AND very close to plane
+				if all(d < 0 for d in deltas[-2:]):  # Last 2 deltas negative
+					self.flight_phase = 'INTERCEPTED'
+					return True
+				else:
+					self.flight_phase = 'DESCENDING'
+			else:
+				self.flight_phase = 'DESCENDING'
+		else:
+			# Near apex or hovering
+			self.flight_phase = 'APEX'
+		
+		return False
+
 
 	# ---------- Main loop ----------
 	def run(self):
@@ -291,13 +371,30 @@ class CameraWorker(QtCore.QThread):
 				if self.req_depth and not self.req_rgb: self.view_mode = "Depth"
 				if not self.req_depth and self.req_rgb: self.view_mode = "RGB"
 
-			# # Apply RS filters if available
-			# try:
-				# if self.temporal: depth_frame = self.temporal.process(depth_frame)
-				# if self.spatial:  depth_frame = self.spatial.process(depth_frame)
-				# if self.holes:    depth_frame = self.holes.process(depth_frame)
-			# except Exception:
-			# 	pass
+			# Apply RS filters with depth-to-disparity transform
+			try:
+				if self.depth_to_disparity is not None:
+					# Convert depth → disparity
+					depth_frame = self.depth_to_disparity.process(depth_frame)
+					
+					# Apply spatial filter (in disparity space)
+					if self.spatial:
+						depth_frame = self.spatial.process(depth_frame)
+					
+					# Apply temporal filter (in disparity space)
+					if self.temporal:
+						depth_frame = self.temporal.process(depth_frame)
+					
+					# Convert disparity → depth
+					if self.disparity_to_depth:
+						depth_frame = self.disparity_to_depth.process(depth_frame)
+					
+					# Fill holes (in depth space)
+					if self.hole_fill:
+						depth_frame = self.hole_fill.process(depth_frame)
+			except Exception as e:
+				# If filtering fails, continue with raw frame
+				pass
 
 			# Compose Frames
 			if 1:
@@ -400,6 +497,13 @@ class CameraWorker(QtCore.QThread):
 				if self.track:
 					# ---- STATE: IDLE ----
 					if self.det_state == "IDLE":
+						# Reset flight tracking when idle
+						self.flight_phase = "NONE"
+						self.apex_reached = False
+						self.first_descent_sent = False
+						self.intercept_detected = False
+						self.consecutive_descent_frames = 0
+						
 						# try to seed
 						if self.save_detection_debug:
 							debug_dict = {
@@ -421,7 +525,7 @@ class CameraWorker(QtCore.QThread):
 							self.v_hist.clear()
 							self.trajectory_points = []
 							self.pos_hist.append((cx, cy))
-							self.v_hist.append(depth_mm / 1000.0)
+							self.v_hist.append(xyz_p)
 
 							# Enter PENDING (do NOT start recording yet)
 							self.det_state = "PENDING"
@@ -476,7 +580,7 @@ class CameraWorker(QtCore.QThread):
 							cx, cy = cxy
 							self.ball_depth_mm = float(depth_mm)
 							self.pos_hist.append((cx, cy))
-							self.v_hist.append(depth_mm / 1000.0)
+							self.v_hist.append(xyz_p)
 							
 							now = time.time()
 							if xyz_p is not None:
@@ -505,10 +609,12 @@ class CameraWorker(QtCore.QThread):
 									print("Failed to enter tracking consec.")
 								if not ok_any4:
 									print("Failed any 4")
+								else:
+									print('ANY 4!!!')
 
 								if (ok_consecutive or ok_any4) and not self.tracker_initialized:
 									if self._initialize_tracker_from_observations():
-										self.det_state = "TRACKING"
+										self.det_state = "ASCENDING"
 										self.validated_detection = True
 										
 										# Start review if recording enabled
@@ -538,7 +644,7 @@ class CameraWorker(QtCore.QThread):
 							self.trajectory_points = []
 
 					# ---- STATE: TRACKING (validated, tracker active) ----
-					elif self.det_state == "TRACKING":
+					elif self.det_state == "ASCENDING" or self.det_state == "CLIMAX" or self.det_state == "DESCENDING":
 						pred_depth_mm = None
 						now = time.time()
 
@@ -564,14 +670,14 @@ class CameraWorker(QtCore.QThread):
 								meta["pred_r"] = self.calib_radius_px
 								meta["pred_depth"] = pred_depth_mm
 								debug_dict = {
-									"state": "TRACKING",
+									"state": self.det_state,
 									"pos_history": list(self.pos_hist[-1]),
 									"ball_depth": self.ball_depth_mm,
 
 								} if self.save_detection_debug else None
 								
 							
-							if 1: # TRAJECTORY + INTERCEPT
+							if 1: # TRAJECTORY + INTERCEPT (with smart phase detection)
 								# Compute and store trajectory
 								stop_on_plane = None      
 								if self.plane is not None:
@@ -581,44 +687,61 @@ class CameraWorker(QtCore.QThread):
 								meta["trajectory_px"] = self.trajectory_points.copy()
 								
 								# Predict intercept with plane
-								if self.plane is not None:
+								if self.plane is not None and not self.intercept_detected:
 									n_use = np.asarray(self.plane.n, float).reshape(3)
 									d_use = float(self.plane.d)
 									t_hit, p_hit = self.tracker.predict_intercept_with_plane(n_use, d_use, t_max=2.0)
 									
-									
 									if t_hit is not None and p_hit is not None:
+										
+										# Calculate plane coordinates
 										intercept_uv = (p_hit - self.plane.p0) @ self.plane.R_w
-										print("x: ",float(intercept_uv[0])*1000.0+450.0)
-										print("y: ",float(intercept_uv[1])*1000.0+450.0)
+										x_mm = float(intercept_uv[0])*1000.0 + 450.0
+										y_mm = float(intercept_uv[1])*1000.0 + 450.0
+										
+										# Validate bounds
+										if not self._is_in_bounds(x_mm, y_mm):
+											# Log out of bounds prediction but don't send
+											if debug_dict:
+												debug_dict["out_of_bounds"] = {"x": x_mm, "y": y_mm}
+											x_mm = None
+											y_mm = None
+										
 										meta["intercept_t"] = float(t_hit)
 										meta["intercept_xyz"] = [float(p_hit[0]), float(p_hit[1]), float(p_hit[2])]
 										
-										# Publish to IPC and Arduino whenever we have an intercept in LIVE mode
-										if authority == "LIVE":
-											# Send to IPC (for simulation)
-											if self.itc_pub and (now - self.last_pub_ts) >= IPC_MIN_PERIOD_S:
-												try:
-													self.itc_pub.publish(
-														x_mm=float(intercept_uv[0])*1000.0+450.0,
-														y_mm=float(intercept_uv[1])*1000.0+450.0,
-														t_hit_s=float(t_hit),
-														source="tracker"
-													)
-													self.last_pub_ts = now
-												except Exception as e:
-													self.event.emit(f"[IPC] publish failed: {e}")
+										# SPARSE SENDING LOGIC - Only send during descent at controlled rate
+										if authority == "LIVE" and x_mm is not None and y_mm is not None:
+											should_send = self._should_send_intercept(now)
 											
-											# Send to Arduino (if enabled)
-											if self.send_to_arduino:
-												self.serial_sender.send(p_hit[0], p_hit[1], t_hit)
+											if should_send:
+												# Send to IPC (for simulation)
+												if self.itc_pub:
+													try:
+														self.itc_pub.publish(
+															x_mm=x_mm,
+															y_mm=y_mm,
+															t_hit_s=float(t_hit),
+															source="tracker"
+														)
+														self.last_pub_ts = now
+														self.last_descent_send_time = now
+														if not self.first_descent_sent:
+															self.first_descent_sent = True
+															self.event.emit(f"First descent intercept: ({x_mm:.1f}, {y_mm:.1f})")
+													except Exception as e:
+														self.event.emit(f"[IPC] publish failed: {e}")
+												
+												# Send to Arduino (if enabled)
+												if self.send_to_arduino:
+													self.serial_sender.send(p_hit[0], p_hit[1], t_hit)
 						else:
 							# No EKF yet, use simple prediction
 							pred_px = self.fallback_pixel_vel()
 							meta["pred_px"] = (int(pred_px[0]), int(pred_px[1]))
 
 						# Focused Extraction from Depth Feed
-						cxy, depth_mm, exp_r, xyz_p = self._tracking_detector_scheduler(depth_u16, self.pos_hist[-1], pred_px, self.calib_radius_px, self.ball_depth_mm, pred_depth_mm, base_w, base_h, debug_dict=debug_dict)
+						cxy, depth_mm, exp_r, xyz_p = self._tracking_detector_scheduler(depth_u16, self.pos_hist[-1], pred_px, self.calib_radius_px, self.ball_depth_mm, self.v_hist[-1], pred_depth_mm, base_w, base_h, debug_dict=debug_dict)
 						if debug_dict and meta.get("debug") is not None:
 							meta["debug"] = debug_dict
 						# print("exp_r: ", exp_r)
@@ -635,16 +758,12 @@ class CameraWorker(QtCore.QThread):
 								try:
 									meas_p3d = np.asarray(xyz_p, float)
 									self.tracker.update_xyz(meas_p3d, gate_alpha=GATE_ALPHA, t_abs=now)
-									
-									# Also add to observation buffer for LSQ
-									if self.predictor_mode == "lsq":
-										self.tracker_observations.append((now, meas_p3d))
 								except Exception as e:
 									self.event.emit(f"EKF update failed: {e}")
 							
 							self.ball_depth_mm = float(depth_mm)
 							self.pos_hist.append((cx, cy))
-							self.v_hist.append(depth_m)
+							self.v_hist.append(xyz_p)
 							self.miss_streak = 0
 
 							meta["meas_px"] = (cx, cy)
@@ -661,22 +780,10 @@ class CameraWorker(QtCore.QThread):
 									px, py = meta["pred_px"]
 									dpx, dpy = _map_px_for_display(self.rot_k, px, py, base_w, base_h)
 									cv2.circle(show_bgr, (int(dpx), int(dpy)), 5, (255, 255, 255), 1, cv2.LINE_AA)
-								
 						else:
 							self.miss_streak += 1
-							
-							# Even without detection, still draw predicted trajectory
-							if show_bgr is not None and self.view_mode != "Fast" and len(self.trajectory_points) > 1:
-								for i in range(len(self.trajectory_points) - 1):
-									p1 = self.trajectory_points[i]
-									p2 = self.trajectory_points[i + 1]
-									dp1x, dp1y = _map_px_for_display(self.rot_k, p1[0], p1[1], base_w, base_h)
-									dp2x, dp2y = _map_px_for_display(self.rot_k, p2[0], p2[1], base_w, base_h)
-									h_img, w_img = show_bgr.shape[:2]
-									if (0 <= dp1x < w_img and 0 <= dp1y < h_img and 
-										0 <= dp2x < w_img and 0 <= dp2y < h_img):
-										cv2.line(show_bgr, (int(dp1x), int(dp1y)), (int(dp2x), int(dp2y)), 
-												(255, 128, 0), 1, cv2.LINE_AA)  # Orange when no detection
+							self.v_hist.append(p_pred)
+							# self.pos_hist.append((pred_px[0], pred_px[1]))
 							
 							if self.miss_streak >= self.LOSE_AFTER_MISSES:
 								# start post-roll then drop back to IDLE
@@ -693,6 +800,27 @@ class CameraWorker(QtCore.QThread):
 								self.trajectory_points = []
 								self.event.emit("Ball lost - EKF reset")
 
+						# After updates, check for intercept and update the flight stage state
+						self._check_for_intercept()
+
+					# Intercepted, return to "IDLE" after 5 second cool down
+					elif self.det_state == "INTERCEPTED":
+						intercept_time = time.time()
+						self.det_state = "PAUSE"
+						self.validated_detection = False
+						self.tracker_initialized = False
+						self.hit_streak = 0
+						self.miss_streak = 0
+						self.pos_hist.clear()
+						self.v_hist.clear()
+						self.tracker_observations.clear()
+						self.trajectory_points = []
+
+					else:
+						if time.time() - intercept_time > 5:
+							self.det_state = "IDLE"
+
+					
 					# Continue with prebuffer and review logic...
 					self._prebuf.append((depth_u16.copy(), meta.copy()))
 
@@ -735,8 +863,10 @@ class CameraWorker(QtCore.QThread):
 					alpha = 0.15
 					self._fps_ema = inst_fps if self._fps_ema is None else (1-alpha)*self._fps_ema + alpha*inst_fps
 
+			# Add flight phase to status
+			phase_str = f"Phase: {self.flight_phase}" if self.flight_phase != "NONE" else ""
 			fps_txt = f"{self._fps_ema:0.1f} FPS" if self._fps_ema else "— FPS"
-			self.status.emit(f"Authority: {authority} | Arduino: {'ON' if self.send_to_arduino else 'OFF'} | {fps_txt}")
+			self.status.emit(f"Authority: {authority} | Arduino: {'ON' if self.send_to_arduino else 'OFF'} | {fps_txt} | {phase_str}")
 
 		# cleanup
 		try:
@@ -818,14 +948,35 @@ class CameraWorker(QtCore.QThread):
 					print(e)
 					pass
 
-			# EXPLORE LATER
-			# RealSense post-processing filters to reduce speckle & holes
-			# try:
-			self.spatial = rs.spatial_filter()   # edge-preserving spatial
-			self.temporal = rs.temporal_filter() # temporal filter
-			# self.holes = rs.hole_filling_filter()
-			# except Exception:
-			# self.spatial = self.temporal = self.holes = None
+			try:
+				# Depth <-> Disparity transforms
+				self.depth_to_disparity = rs.disparity_transform(True)   # depth → disparity
+				self.disparity_to_depth = rs.disparity_transform(False)  # disparity → depth
+				
+				# Filters (work best in disparity space)
+				self.spatial = rs.spatial_filter()
+				self.spatial.set_option(rs.option.filter_magnitude, 2)      # 2 = moderate smoothing
+				self.spatial.set_option(rs.option.filter_smooth_alpha, 0.4) # 0.5 = balanced
+				self.spatial.set_option(rs.option.filter_smooth_delta, 20)  # 20 = preserve edges
+				self.spatial.set_option(rs.option.holes_fill, 0)            # 0 = don't fill holes yet
+				
+				self.temporal = rs.temporal_filter()
+				self.temporal.set_option(rs.option.filter_smooth_alpha, 0.2)  # 0.4 = moderate persistence
+				self.temporal.set_option(rs.option.filter_smooth_delta, 20)   # 20 = edge sensitivity
+
+				# Hole filling (after converting back to depth)
+				self.hole_fill = rs.hole_filling_filter()
+				# Hole fill: Light
+				self.hole_fill.set_option(rs.option.holes_fill, 1)
+				
+				self.event.emit("Depth filters initialized with disparity transform")
+			except Exception as e:
+				self.event.emit(f"Filter init failed: {e}")
+				self.depth_to_disparity = None
+				self.disparity_to_depth = None
+				self.spatial = None
+				self.temporal = None
+				self.hole_fill = None
 
 			self.event.emit(f"Camera opened (depth={want_depth}, rgb={want_rgb}).")
 			return True
@@ -927,39 +1078,6 @@ class CameraWorker(QtCore.QThread):
 			pred_px = self.pos_hist[-1]
 		return pred_px
 	
-	# --------- Detectors ----------------
-	# def _dt_detect_circle_in_depth(self, depth_u16):
-	# 	depth_mm = depth_u16 * self.depth_scale * 1000.0
-	# 	mask = np.zeros_like(depth_u16, np.uint8)
-
-	# 	np.putmask(mask, 
-	# 		 ((depth_mm > self.depth_band[0]) & 
-	#  		  (depth_mm < self.depth_band[1])), 255)
-
-	# 	mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN, np.ones((5,5), np.uint8))
-	# 	cnts, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
-
-	# 	best = None; best_circ = 0.0; min_circ = 0.2; best_xyz = None
-	# 	for cnt in cnts:
-	# 		(cx, cy), r = cv2.minEnclosingCircle(cnt)
-	# 		P_cam = depth_px_to_world(depth_u16, cx, cy, self.depth_scale, self.intrinsics, k=1)
-	# 		in_roi, _ = _roi_mask_points_world(P_cam, self.plane, self.roi_dict)
-			
-	# 		if np.any(in_roi):
-	# 			# print('SOMETHING')
-	# 			area = cv2.contourArea(cnt)
-	# 			per = cv2.arcLength(cnt, True)
-	# 			circ = 4*np.pi*area/(per*per) if per>0 else 0.0
-	# 			if circ <= min_circ or circ <= best_circ: continue
-	# 			m = np.zeros_like(depth_u16, np.uint8)
-	# 			cv2.drawContours(m, [cnt], 0, 255, -1)
-	# 			vals = depth_mm[m==255]; vals = vals[vals>0]
-	# 			if vals.size == 0: continue
-	# 			best = ((int(cx),int(cy)), int(r), float(np.median(vals)))
-	# 			best_xyz = P_cam
-	# 			best_circ = circ
-
-	# 	return best, best_xyz  # (center(x,y), radius_px, depth_mm) or None
 
 	def _global_detect(self, depth_u16):
 		depth_mm = depth_u16.astype(np.float32) * float(self.depth_scale) * 1000.0
@@ -1051,7 +1169,7 @@ class CameraWorker(QtCore.QThread):
 
 		return best, best_xyz
 
-	def _tracking_detector_scheduler(self, depth_u16, last_px, pred_px, calib_r_px, depth_mm, pred_depth_mm, base_w, base_h, debug_dict=None):
+	def _tracking_detector_scheduler(self, depth_u16, last_px, pred_px, calib_r_px, depth_mm, prev_xyz, pred_depth_mm, base_w, base_h, debug_dict=None):
 
 		stages = [
 			dict(search_radius_px= max(24, int(2*calib_r_px)), depth_tol_mm=100),
@@ -1068,7 +1186,7 @@ class CameraWorker(QtCore.QThread):
 			stage_debug = {} if debug_dict is not None else None
 			
 			cxy, depth_mm, exp_r, xyz_p = self._tracking_detector(
-				depth_u16, last_px, pred_px, depth_mm, pred_depth_mm, calib_r_px,
+				depth_u16, last_px, pred_px, depth_mm, pred_depth_mm, prev_xyz, calib_r_px,
 				search_radius_px=st["search_radius_px"],
 				depth_tol_mm=st["depth_tol_mm"]
 			)
@@ -1089,29 +1207,26 @@ class CameraWorker(QtCore.QThread):
 		return None, None, None, None
 
 	def _tracking_detector(self, depth_u16, last_px, pred_xy, ball_depth_mm,
-                       pred_depth_mm, expected_r_px, search_radius_px=200,
+                       pred_depth_mm, prev_xyz, expected_r_px, search_radius_px=200,
                        depth_tol_mm=15):
-		"""
-		TRACKING detector:
-		- Same pipeline as _global_detect:
-			band -> open -> CC-with-stats -> mean-depth -> physics radius ->
-			2x diameter bbox cap -> ROI@centroid -> contour+circularity -> score
-		- Extras for tracking:
-			* constrained by a search disc around pred_xy
-			* candidate score also includes distance to pred
-		- No blob expansion/refinement.
-		Returns: (found_cxy, final_depth_mm, r_phys_px, found_xyz) or (None,...)
-		"""
+
 		# --- Depth -> mm
 		depth_mm = depth_u16.astype(np.float32) * float(self.depth_scale) * 1000.0
 		H, W = depth_u16.shape
 
 		# Use EKF predicted depth if we have it; this recentres the band
 		center_mm = float(pred_depth_mm) if (pred_depth_mm is not None and pred_depth_mm > 0) else float(ball_depth_mm)
-		band_lo, band_hi = (center_mm - float(depth_tol_mm)), (center_mm + float(depth_tol_mm))
+		
+		# --- 1) Depth band
+		tight_banding = False
+		if tight_banding:
+			band_lo, band_hi = (center_mm - float(depth_tol_mm)), (center_mm + float(depth_tol_mm))
+			band = ((depth_mm > band_lo) & (depth_mm < band_hi)).astype(np.uint8) * 255
+		else:
+			band_lo, band_hi = float(self.depth_band[0]), float(self.depth_band[1])
+			band = np.zeros_like(depth_u16, np.uint8)
+			np.putmask(band, ((depth_mm > band_lo) & (depth_mm < band_hi)), 255)
 
-		# --- 1) Depth band (same as global)
-		band = ((depth_mm > band_lo) & (depth_mm < band_hi)).astype(np.uint8) * 255
 		band = cv2.morphologyEx(band, cv2.MORPH_OPEN, np.ones((3,3), np.uint8))
 
 		# --- 2) Search disc (centre = pred, pad by motion vs last so we don’t miss)
@@ -1216,6 +1331,15 @@ class CameraWorker(QtCore.QThread):
 
 		if best_cnt is None or found_cxy is None:
 			return None, None, None, None
+		
+		if prev_xyz is not None and found_xyz is not None:
+			prev_xyz = np.asarray(prev_xyz, dtype=float).reshape(3)
+			curr_xyz = np.asarray(found_xyz, dtype=float).reshape(3)
+			if np.isfinite(prev_xyz).all() and np.isfinite(curr_xyz).all():
+				jump_m = float(np.linalg.norm(curr_xyz - prev_xyz))
+				if jump_m > 0.3:
+					print(f"[TRACKING] Reject: XYZ jump {jump_m:.3f} m > 0.3 m")
+					return None, None, None, None
 
 		# --- 5) Final depth = median inside accepted component (same as global option)
 		m = np.zeros_like(mask, np.uint8)
@@ -1229,7 +1353,7 @@ class CameraWorker(QtCore.QThread):
 		return found_cxy, final_depth, float(r_phys_win), found_xyz
 	
 
-	def _pending_detector(self, depth_u16, last_px, pred_xy, ball_depth_mm, prev_depth,
+	def _pending_detector(self, depth_u16, last_px, pred_xy, ball_depth_mm, prev_xyz,
                       expected_r_px, search_radius_px=200, depth_tol_mm=15):
 		"""
 		PENDING detector: same logic as _global_detect but constrained by
@@ -1240,9 +1364,15 @@ class CameraWorker(QtCore.QThread):
 		depth_mm = depth_u16.astype(np.float32) * float(self.depth_scale) * 1000.0
 		H, W = depth_u16.shape
 
-		# --- 1) Depth band (same as global)
-		band_lo, band_hi = float(ball_depth_mm - depth_tol_mm), float(ball_depth_mm + depth_tol_mm)
-		band = ((depth_mm > band_lo) & (depth_mm < band_hi)).astype(np.uint8) * 255
+		# --- 1) Depth band 
+		tight_banding = False
+		if tight_banding:
+			band_lo, band_hi = float(ball_depth_mm - depth_tol_mm), float(ball_depth_mm + depth_tol_mm)
+			band = ((depth_mm > band_lo) & (depth_mm < band_hi)).astype(np.uint8) * 255
+		else:
+			band_lo, band_hi = float(self.depth_band[0]), float(self.depth_band[1])
+			band = np.zeros_like(depth_u16, np.uint8)
+			np.putmask(band, ((depth_mm > band_lo) & (depth_mm < band_hi)), 255)
 
 		# small open (same kernel as global)
 		band = cv2.morphologyEx(band, cv2.MORPH_OPEN, np.ones((3,3), np.uint8))
@@ -1310,14 +1440,13 @@ class CameraWorker(QtCore.QThread):
 			cx_f, cy_f = centroids[lab]
 			P_cam = depth_px_to_world(depth_u16, cx_f, cy_f, self.depth_scale, self.intrinsics, k=1)
 
-			prev_xyz = backproject_px_to_cam(float(last_px[0]), float(last_px[1]), prev_depth, self.intrinsics)
 			if prev_xyz is not None and found_xyz is not None:
 				prev_xyz = np.asarray(prev_xyz, dtype=float).reshape(3)
 				curr_xyz = np.asarray(found_xyz, dtype=float).reshape(3)
 				if np.isfinite(prev_xyz).all() and np.isfinite(curr_xyz).all():
 					jump_m = float(np.linalg.norm(curr_xyz - prev_xyz))
-					if jump_m > 1.0:
-						print(f"[PENDING] Reject: XYZ jump {jump_m:.3f} m > 1.0 m")
+					if jump_m > 0.2:
+						print(f"[PENDING] Reject: XYZ jump {jump_m:.3f} m > 0.2 m")
 						return None, None, None, None
 					
 			in_roi, _ = _roi_mask_points_world(P_cam, self.plane, self.roi_dict)
@@ -1370,71 +1499,7 @@ class CameraWorker(QtCore.QThread):
 		final_depth = float(np.median(vals))
 		return found_cxy, final_depth, r_phys, found_xyz
 
-	# def _pending_detector(self, depth_u16, last_px, pred_xy, ball_depth_mm, expected_r_px, search_radius_px=200, depth_tol_mm=15):
-	# 	depth_mm = depth_u16 * self.depth_scale * 1000.0
-	# 	band = ((depth_mm > (ball_depth_mm - depth_tol_mm)) &
-	# 			(depth_mm < (ball_depth_mm + depth_tol_mm))).astype(np.uint8)*255
-		
-	# 	#? VERIFY ME
-	# 	if pred_xy[1] > last_px[1]: search_px = pred_xy
-	# 	else: search_px = last_px
-
-	# 	h, w = depth_u16.shape
-	# 	px = int(np.clip(search_px[0], 0, w-1)); py = int(np.clip(search_px[1], 0, h-1))
-	# 	disc = np.zeros_like(band); cv2.circle(disc, (px,py), int(search_radius_px), 255, -1)
-	# 	mask = cv2.bitwise_and(band, disc)
-
-	# 	cnts, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
-	# 	best_cnt, best_score, found_cxy, found_xyz = None, 1e9, None, None
-	# 	backup = None
-	# 	print(f'Detected {len(cnts)} conts')
-	# 	for c in cnts:
-	# 		# area = cv2.contourArea(c)
-	# 		(x,y), r = cv2.minEnclosingCircle(c)
-	# 		P_cam = depth_px_to_world(depth_u16, x, y, self.depth_scale, self.intrinsics, k=1)
-	# 		if r <= 0: continue
-	# 		in_roi, _ = _roi_mask_points_world(P_cam, self.plane, self.roi_dict)
-
-	# 		if np.any(in_roi):
-	# 			if y > last_px[1]:
-	# 				if self.do_blob_expansion:
-	# 					refined = self.refine_blob_from_seed(band, (x,y), r_hint_px=r, r_max_px=int(2*search_radius_px))
-	# 					if refined[0] is not None:
-	# 						(x, y), r, c_mask, c = refined
-	# 						P_cam = depth_px_to_world(depth_u16, x, y, self.depth_scale, self.intrinsics, k=1)
-
-	# 				err = abs(r - expected_r_px)
-	# 				if err < best_score:
-	# 					best_score = err; best_cnt = c; found_cxy = (int(x), int(y)); found_xyz = P_cam
-	# 			else:
-	# 				backup = {"best_cnt": c,
-	# 		   				  "found_cxy": (int(x), int(y)),
-	# 						  "found_xyz": P_cam,
-	# 						  "r": r}
-
-	# 	if best_cnt is None or found_cxy is None:
-	# 		if backup is None:
-	# 			return None, None, None, None
-	# 		else:
-	# 			print('Using blob below.')
-	# 			best_cnt = backup['best_cnt']; found_cxy = backup['found_cxy']; found_xyz = backup['found_xyz']; r = backup['r']
-
-	# 	m = np.zeros_like(mask); cv2.drawContours(m, [best_cnt], -1, 255, -1)
-	# 	vals = depth_mm[m==255]
-	# 	vals = vals[(vals > (ball_depth_mm - depth_tol_mm)) & (vals < (ball_depth_mm + depth_tol_mm))]
-	# 	if vals.size == 0: return None, None, None, None
-	# 	return found_cxy, float(np.median(vals)), r, found_xyz
-	
 	def refine_blob_from_seed(self, band, seed_xy, r_hint_px, r_max_px=None, min_area_frac=0.25, max_area_frac=2.0):
-		"""
-		depth_u16: full depth image in mm (uint16)
-		seed_xy: (cx, cy) from tight ROI stage
-		z_mm, tol_mm: ball depth band center & half-width, in mm
-		r_hint_px: expected radius in px
-		r_max_px: optional hard cap on blob extent (guard against leaks)
-		reject_below_y: if set, drop any pixels with y > this (hand-rejection while Pending)
-		Returns: (center_xy, radius_px, inlier_mask, contour)
-		"""
 		H, W = band.shape[:2]
 		cx, cy = int(seed_xy[0]), int(seed_xy[1])
 
@@ -1613,6 +1678,8 @@ class CameraWorker(QtCore.QThread):
 			
 			if self.predictor_mode == "lsq":
 				self.tracker = BallisticLSQ(g=g_vec, R_xyz=R_XYZ)
+			if self.predictor_mode == "polyfit":
+				self.tracker = SimpleBallisticPolyfit(g=g_vec, R_xyz=R_XYZ)
 			elif self.predictor_mode == "kf_nodrag":
 				self.tracker = KalmanFilter3D(g=g_vec, gamma=0.0, Q_pos=Q_POS, Q_vel=Q_VEL, R_xyz=R_XYZ)
 			elif self.predictor_mode == "kf_linear":
@@ -1781,7 +1848,8 @@ class MainWindow(QtWidgets.QMainWindow):
 			"KF (No Drag)",
 			"KF (Linear Drag)", 
 			"EKF (Quadratic Drag)",
-			"Least Squares"
+			"Least Squares",
+			"Polynomial Fit"
 		])
 		self.cb_predictor.setCurrentText("KF (Linear Drag)")  # Default
 		row_predictor.addWidget(self.cb_predictor, 1)
@@ -1810,7 +1878,8 @@ class MainWindow(QtWidgets.QMainWindow):
 			"KF (No Drag)": "kf_nodrag",
 			"KF (Linear Drag)": "kf_linear",
 			"EKF (Quadratic Drag)": "ekf_quadratic",
-			"Least Squares": "lsq"
+			"Least Squares": "lsq",
+			"Polynomial Fit": "polyfit"
 		}
 
 		_DET_MAP_CODE2UI = {v:k for k,v in _DET_MAP_UI2CODE.items()}
@@ -2295,9 +2364,9 @@ class MainWindow(QtWidgets.QMainWindow):
 			self.fast_blink_timer.stop()
 			self.fast_indicator.setStyleSheet(
 				"QLabel { "
-				"background-color: #ffff00; "
+				"background-color: #ff00ff; "
 				"border-radius: 6px; "
-				"border: 1px solid #00cc00; "
+				"border: 1px solid #ffcc00; "
 				"}"
 			)
 		else:

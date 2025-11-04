@@ -522,6 +522,12 @@ class GantrySim:
 			self._last_mode_sent = None
 		print("[HW] Disconnected")
 
+	def clear_received_intercepts(self):
+		"""Clear all received intercept predictions from visualization"""
+		with self.lock:
+			self.received_intercepts.clear()
+		print("[SIM] Cleared all received intercept predictions")
+
 	def _hw_send(self, s: str, force=False):
 		if not self.hw:
 			return
@@ -1867,6 +1873,7 @@ def run_control_panel(sim: GantrySim):
 		add_btn(2, 1, "Send Smart (U)",  do_smart)
 		add_btn(3, 0, "Circle (C)", do_circle)
 		add_btn(3, 1, "Square (S)", do_square)
+		add_btn(4, 0, "Clear Predictions", lambda: sim.clear_received_intercepts())
 		root.addLayout(grid)
 		_cards_sim_only.append(grid)
 

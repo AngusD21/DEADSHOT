@@ -681,3 +681,276 @@ class BallisticLSQ:
             t, p_prev, phi_prev = t_next, p_next, phi_next
 
         return None, None
+
+
+# SIMPLE_BALLISTIC_PREDICTOR.py
+_EPS = 1e-9
+
+class SimpleBallisticPolyfit:
+    
+    def __init__(
+        self,
+        g=(0.0, 9.81, 0.0),
+        R_xyz=(5e-4, 5e-4, 1e-3),
+        max_points=64,
+        init_pos_var=1e-2,
+        init_vel_var=1e-1
+    ):
+        self.g = np.asarray(g, float).reshape(3)
+        self.R = np.diag(R_xyz).astype(float)
+        self.obs = deque(maxlen=int(max_points))
+        
+        self.x = np.zeros(6, float)  # [px, py, pz, vx, vy, vz]
+        self.P = np.diag([init_pos_var]*3 + [init_vel_var]*3).astype(float)
+        
+        # Diagnostics
+        self.last_fit_info = {}
+
+    def initialize(self, observations: list[tuple[float, np.ndarray]]):
+        """Initialize from list of (time, position) observations"""
+        self.obs.clear()
+        
+        if len(observations) == 0:
+            return
+        
+        for t, p in observations:
+            self.obs.append((float(t), np.asarray(p, float).reshape(3)))
+        
+        self._update_state_from_fit()
+
+    def _fit_simple(self):
+   
+        if len(self.obs) < 2:
+            return None
+        
+        # Get time and position arrays
+        t_arr = np.array([ti for (ti, _) in self.obs], float)
+        P = np.stack([pi for (_, pi) in self.obs], axis=0)  # shape: (n_obs, 3)
+        
+        # Reference time (make relative to first observation)
+        t0 = t_arr[0]
+        t_rel = t_arr - t0
+        
+        # Fit each axis independently
+        p0 = np.zeros(3)
+        v0 = np.zeros(3)
+        a_fitted = np.zeros(3)
+        
+        fit_quality = np.zeros(3)  # R² for each axis
+        
+        for k in range(3):
+            if len(self.obs) >= 3:
+                # Fit quadratic: p(t) = a*t² + b*t + c
+                coeffs = np.polyfit(t_rel, P[:, k], deg=2)
+                a_fitted[k] = coeffs[0]  # coefficient of t²
+                v0[k] = coeffs[1]        # coefficient of t
+                p0[k] = coeffs[2]        # constant
+                
+                # Compute R² to assess fit quality
+                p_pred = np.polyval(coeffs, t_rel)
+                ss_res = np.sum((P[:, k] - p_pred)**2)
+                ss_tot = np.sum((P[:, k] - np.mean(P[:, k]))**2)
+                fit_quality[k] = 1 - (ss_res / (ss_tot + 1e-10))
+                
+            else:
+                # Only 2 points: fit line
+                coeffs = np.polyfit(t_rel, P[:, k], deg=1)
+                a_fitted[k] = 0.0
+                v0[k] = coeffs[0]
+                p0[k] = coeffs[1]
+                fit_quality[k] = 1.0  # Perfect fit for 2 points with line
+        
+        # Store diagnostic info
+        self.last_fit_info = {
+            't0': t0,
+            'n_obs': len(self.obs),
+            't_span': t_rel[-1] - t_rel[0] if len(t_rel) > 1 else 0.0,
+            'p0': p0.copy(),
+            'v0': v0.copy(),
+            'a_fitted': a_fitted.copy(),
+            'g_estimated': 2.0 * a_fitted,
+            'fit_quality_R2': fit_quality.copy(),
+            'speed': np.linalg.norm(v0),
+            'direction': v0 / (np.linalg.norm(v0) + 1e-10),
+        }
+        
+        return t0, p0, v0, a_fitted
+
+    def _update_state_from_fit(self):
+        """Update x from current fit"""
+        if len(self.obs) == 0:
+            return
+        
+        if len(self.obs) == 1:
+            t, p = self.obs[0]
+            self.x[:3] = p
+            self.x[3:] = 0.0
+        else:
+            fit = self._fit_simple()
+            if fit is None:
+                t, p = self.obs[-1]
+                self.x[:3] = p
+                self.x[3:] = 0.0
+            else:
+                t0, p0, v0, a = fit
+                t_last = self.obs[-1][0]
+                dt = t_last - t0
+                
+                # Propagate to last observation time using fitted parabola
+                self.x[:3] = p0 + v0 * dt + a * dt**2
+                self.x[3:] = v0 + 2.0 * a * dt
+
+    def predict(self, dt: float = None, t_abs: float = None) -> tuple[np.ndarray, np.ndarray]:
+        """Predict state (refits on each call)"""
+        self._update_state_from_fit()
+        return self.x.copy(), self.P.copy()
+
+    def update_xyz(self, z_xyz: np.ndarray, gate_alpha: float | None = None, t_abs: float = None):
+        """Add new observation"""
+        if t_abs is None:
+            t_abs = time.time()
+        
+        z = np.asarray(z_xyz, dtype=float).reshape(3)
+        
+        # Simple gating (if requested)
+        if gate_alpha is not None and len(self.obs) >= 2:
+            self._update_state_from_fit()
+            y = z - self.x[:3]
+            
+            try:
+                d2 = float(y.reshape(1,3) @ np.linalg.inv(self.R) @ y.reshape(3,1))
+            except np.linalg.LinAlgError:
+                d2 = float(y @ (np.linalg.pinv(self.R) @ y))
+            
+            thresh = 11.345 if gate_alpha >= 0.99 else 7.815
+            
+            if d2 > thresh:
+                return self.x.copy(), self.P.copy(), d2, thresh
+        
+        # Add observation
+        self.obs.append((float(t_abs), z.copy()))
+        self._update_state_from_fit()
+        
+        return self.x.copy(), self.P.copy(), None, None
+
+    def simulate_trajectory(self, T: float, step: float = 0.05, stop_on_plane=None, return_on_cross=True):
+        """Simulate trajectory using fitted parabola"""
+        fit = self._fit_simple()
+        if fit is None or len(self.obs) == 0:
+            return np.asarray([self.x[:3]])
+        
+        t0, p0, v0, a = fit
+        t_start = self.obs[-1][0]
+        
+        n = d = None
+        if stop_on_plane is not None:
+            n, d = stop_on_plane
+            n = np.asarray(n, float).reshape(3)
+            def phi(pp): return float(n @ pp + d)
+        
+        out = []
+        t_rel_start = t_start - t0
+        
+        def pos_at_rel_time(t_rel):
+            return p0 + v0 * t_rel + a * t_rel**2
+        
+        p = pos_at_rel_time(t_rel_start)
+        out.append(p.copy())
+        
+        if stop_on_plane is not None and phi(p) < 0.0:
+            return np.asarray(out)
+        
+        steps = max(1, int(np.ceil(T / step)))
+        for k in range(1, steps + 1):
+            t_rel = t_rel_start + k * step
+            p = pos_at_rel_time(t_rel)
+            
+            if stop_on_plane is not None and phi(p) < 0.0:
+                if not return_on_cross:
+                    break
+                out.append(p.copy())
+                break
+            out.append(p.copy())
+        
+        return np.asarray(out)
+
+    def predict_intercept_with_plane(self, n: np.ndarray, d: float, t_max: float = 2.0, step: float = 0.01):
+        """Find intercept with plane using fitted parabola"""
+        fit = self._fit_simple()
+        if fit is None or len(self.obs) == 0:
+            return None, None
+
+        t0, p0, v0, a = fit
+        n = np.asarray(n, dtype=float).reshape(3)
+
+        def pos_at_rel_time(t_rel):
+            return p0 + v0 * t_rel + a * t_rel**2
+
+        def phi(pp):
+            return float(n @ pp + d)
+
+        # Start from last observation
+        t_start = self.obs[-1][0]
+        t_rel_start = t_start - t0
+
+        t = 0.0
+        p_prev = pos_at_rel_time(t_rel_start)
+        phi_prev = phi(p_prev)
+
+        while t < t_max:
+            t_next = t + step
+            p_next = pos_at_rel_time(t_rel_start + t_next)
+            phi_next = phi(p_next)
+
+            if abs(phi_prev) < _EPS:
+                return t, p_prev
+
+            # Sign change → crossing
+            if phi_prev * phi_next < 0.0:
+                a_t, b_t = t, t_next
+                for _ in range(24):
+                    m_t = 0.5 * (a_t + b_t)
+                    m_p = pos_at_rel_time(t_rel_start + m_t)
+                    if phi_prev * phi(m_p) <= 0.0:
+                        b_t = m_t
+                    else:
+                        a_t = m_t
+                t_hit = 0.5 * (a_t + b_t)
+                p_hit = pos_at_rel_time(t_rel_start + t_hit)
+                return t_hit, p_hit
+
+            t, p_prev, phi_prev = t_next, p_next, phi_next
+
+        return None, None
+
+    def get_diagnostics(self):
+        """Return diagnostic information from last fit"""
+        return self.last_fit_info.copy()
+
+    def print_diagnostics(self):
+        """Print diagnostic information"""
+        if not self.last_fit_info:
+            print("No fit performed yet")
+            return
+        
+        info = self.last_fit_info
+        print("\n" + "="*70)
+        print("SIMPLE BALLISTIC FIT DIAGNOSTICS")
+        print("="*70)
+        print(f"Number of observations: {info['n_obs']}")
+        print(f"Time span: {info['t_span']*1000:.1f} ms")
+        print(f"\nFitted initial state:")
+        print(f"  p0 = [{info['p0'][0]:7.4f}, {info['p0'][1]:7.4f}, {info['p0'][2]:7.4f}] m")
+        print(f"  v0 = [{info['v0'][0]:7.4f}, {info['v0'][1]:7.4f}, {info['v0'][2]:7.4f}] m/s")
+        print(f"  Speed: {info['speed']:.3f} m/s")
+        print(f"  Direction: [{info['direction'][0]:6.3f}, {info['direction'][1]:6.3f}, {info['direction'][2]:6.3f}]")
+        print(f"\nFitted acceleration (should be ≈ g/2):")
+        print(f"  a = [{info['a_fitted'][0]:7.4f}, {info['a_fitted'][1]:7.4f}, {info['a_fitted'][2]:7.4f}] m/s²")
+        print(f"  g_est = [{info['g_estimated'][0]:7.3f}, {info['g_estimated'][1]:7.3f}, {info['g_estimated'][2]:7.3f}] m/s²")
+        print(f"\nFit quality (R²) per axis:")
+        print(f"  X: {info['fit_quality_R2'][0]:.4f}")
+        print(f"  Y: {info['fit_quality_R2'][1]:.4f}")
+        print(f"  Z: {info['fit_quality_R2'][2]:.4f}")
+        print("="*70)
+
+
