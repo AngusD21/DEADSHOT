@@ -31,6 +31,7 @@ class CollapsibleCard(QtWidgets.QWidget):
 		self._button.setCheckable(True)
 		self._button.setChecked(not start_collapsed)
 		self._button.setArrowType(QtCore.Qt.DownArrow if not start_collapsed else QtCore.Qt.RightArrow)
+		self._button.setSizePolicy(QtWidgets.QSizePolicy.Expanding, QtWidgets.QSizePolicy.Fixed)
 
 		# Outer frame that draws the border
 		self._frame = QtWidgets.QFrame(self)

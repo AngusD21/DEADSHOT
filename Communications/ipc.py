@@ -184,13 +184,16 @@ class _JsonUdpRx(threading.Thread):
 class UiStatusPublisher:
     """Deadshot -> Sim"""
     def __init__(self): self.tx = _JsonUdpTx(port=STATUS_PORT_UI_TO_SIM)
-    def publish(self, *, send_to_arduino: bool, mirror_mode: bool, plane_w_mm=None, plane_l_mm):
+    def publish(self, *, send_to_arduino: bool, mirror_mode: bool, plane_w_mm, plane_l_mm, flip_swap_xy, flip_invert_x, flip_invert_y):
         self.tx.send({
             "app":"deadshot", "ts": int(time.time()*1000),
             "send_to_arduino": bool(send_to_arduino),
             "mirror_mode": bool(mirror_mode),
             "plane_l_mm": int(plane_w_mm),
-            "plane_w_mm": int(plane_l_mm)
+            "plane_w_mm": int(plane_l_mm),
+            "flip_swap_xy"  :bool(flip_swap_xy),
+            "flip_invert_x" :bool(flip_invert_x),
+            "flip_invert_y" :bool(flip_invert_y),
         })
 
 class SimStatusPublisher:

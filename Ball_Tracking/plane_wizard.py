@@ -509,14 +509,14 @@ class PlaneSetupWizard(QtWidgets.QWidget):
 			row_h = QtWidgets.QWidget(); hh = QtWidgets.QHBoxLayout(row_h); hh.setContentsMargins(0,0,0,0); hh.setSpacing(8)
 			lab_h = QtWidgets.QLabel("Height above plane")
 			self.sp_roi_ymin = QtWidgets.QDoubleSpinBox()
-			self.sp_roi_ymin.setRange(0.0, 3.0); self.sp_roi_ymin.setDecimals(3); self.sp_roi_ymin.setSingleStep(0.01); self.sp_roi_ymin.setSuffix(" m")
+			self.sp_roi_ymin.setRange(-3.0, 3.0); self.sp_roi_ymin.setDecimals(3); self.sp_roi_ymin.setSingleStep(0.01); self.sp_roi_ymin.setSuffix(" m")
 			self.sp_roi_ymin.setButtonSymbols(QtWidgets.QAbstractSpinBox.NoButtons)
 			self.sp_roi_ymax = QtWidgets.QDoubleSpinBox()
-			self.sp_roi_ymax.setRange(0.0, 3.0); self.sp_roi_ymax.setDecimals(3); self.sp_roi_ymax.setSingleStep(0.01); self.sp_roi_ymax.setSuffix(" m")
+			self.sp_roi_ymax.setRange(-3.0, 3.0); self.sp_roi_ymax.setDecimals(3); self.sp_roi_ymax.setSingleStep(0.01); self.sp_roi_ymax.setSuffix(" m")
 			self.sp_roi_ymax.setButtonSymbols(QtWidgets.QAbstractSpinBox.NoButtons)
 
 			self.rs_y = RangeSlider(QtCore.Qt.Horizontal)
-			self.rs_y.setMinimum(0); self.rs_y.setMaximum(4000)  # map mm 0..5000
+			self.rs_y.setMinimum(-4000); self.rs_y.setMaximum(4000)
 			# init from current values (meters -> mm)
 			self.roi_y_min = 0.0
 			self.roi_y_max = 0.2

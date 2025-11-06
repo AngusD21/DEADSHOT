@@ -12,12 +12,13 @@ import numpy as np
 import cv2
 from PyQt5 import QtCore, QtGui, QtWidgets
 import pyrealsense2 as rs
+import pyqtgraph as pg
 
 from Ball_Tracking.ekf import KalmanFilter3D, EKF3DDrag, BallisticLSQ, SimpleBallisticPolyfit
 from Ball_Tracking.review_wizard import ReviewWizard, ReviewCapture
 from Ball_Tracking.plane_wizard import PlaneSetupWizard, TablePlane
 from Ball_Tracking.graphics_objects import AspectImageView, BackgroundLogo, CollapsibleCard, RangeSlider, _apply_overlays, _apply_rotation, _as_np, _compute_cloud, _hstack_same_height, _map_px_for_display, _valid_frame, apply_dark_theme, make_card, bgr_np_to_qimage, _roi_colouring, qimage_to_bgr_np
-from Ball_Tracking.plane_math import _roi_mask_extended_h, _roi_mask_points_world, backproject_px_to_cam, depth_px_to_world, overlay_plane_and_roi_on_bgr_po, colourise_depth, plane_poly_px_from_overlay, roi_mask_points_world
+from Ball_Tracking.plane_math import _roi_mask_extended_h, _roi_mask_points_world, backproject_px_to_cam, depth_px_to_world, overlay_plane_and_roi_on_bgr_po, colourise_depth, plane_poly_px_from_overlay, project_points_px, roi_mask_points_world
 from Communications.ipc import ControlListener, InterceptPublisher, InterceptSender, UiStatusPublisher
 
 # =========================== CONFIG ===========================
@@ -85,6 +86,7 @@ class CameraWorker(QtCore.QThread):
 	fast_ok = QtCore.pyqtSignal(bool)         	# fast connection
 	rgb_for_wizard = QtCore.pyqtSignal(QtGui.QImage)
 	fast_status = QtCore.pyqtSignal(bool, bool, bool)
+	dropUpdate = QtCore.pyqtSignal(object)
 
 	def __init__(self, parent=None):
 		super().__init__(parent)
@@ -179,12 +181,11 @@ class CameraWorker(QtCore.QThread):
 		self.VALIDATION_MIN_HITS = 3      # require 3 consecutive hits to validate
 		self.PENDING_TIMEOUT_S = 1.0      # if not validated within 1.0 s, reset
 		self.LOSE_AFTER_MISSES = 30        # misses to drop TRACKING
-		self.PENDING_MISS_LIMIT = 2       # misses to drop PENDING
+		self.PENDING_MISS_LIMIT = 4       # misses to drop PENDING
 
-		
 		# Adaptive search region parameters
-		self.search_radius_base = 24      # Initial tight search radius (px)
-		self.search_radius_current = 24   # Current search radius (grows on misses)
+		self.search_radius_base = 30      # Initial tight search radius (px)
+		self.search_radius_current = 30   # Current search radius (grows on misses)
 		self.search_radius_max = 120      # Maximum search radius
 		self.search_radius_growth = 12    # Pixels to add per miss
 		self.depth_tol_base = 100         # Fixed depth tolerance (mm)
@@ -222,6 +223,25 @@ class CameraWorker(QtCore.QThread):
 		self.last_z_velocity = 0.0  # Track vertical velocity to detect apex
 		self.consecutive_descent_frames = 0  # Count frames to confirm descent
 
+		# ----- Drop Test Mode -----
+		self.drop_test_mode = False
+		self.drop_px = []
+
+		# Drop-test parameters
+		self.DROP_RADIUS_MM      = 50.0
+		self.DROP_TIME_SPAN_S    = 0.5
+		self.DROP_REFRACTORY_S   = 2.0
+		self.DROP_MAX_CLUSTERS   = 4
+
+		self._drop_recent   = deque(maxlen=50)
+		self._drop_centroids = []              
+		self._drop_last_set_ts = 0.0
+
+		self.flip_swap_xy  = False   # button 1
+		self.flip_invert_x = False   # button 2
+		self.flip_invert_y = False   # button 3
+
+
 	# ---------- Public setters from UI ----------
 
 	def set_send_arduino(self, enabled: bool):
@@ -233,9 +253,26 @@ class CameraWorker(QtCore.QThread):
 			pass
 		self.serial_sender = InterceptSender(self.send_to_arduino, SERIAL_PORT, SERIAL_BAUD)
 
-		self.status_pub.publish(send_to_arduino=self.send_to_arduino,
-								mirror_mode=self.send_to_arduino,
-								plane_w_mm=self.plane.width_m, plane_l_mm=self.plane.length_m)
+		self.update_sim_ui()
+		
+	def update_sim_ui(self):
+
+		if self.plane is not None:
+			if not self.flip_swap_xy:
+				output_w=self.plane.length_m*1000
+				output_l=self.plane.width_m*1000
+			else:
+				output_l=self.plane.length_m*1000
+				output_w=self.plane.width_m*1000
+
+			self.status_pub.publish(
+				send_to_arduino=self.send_to_arduino,
+				mirror_mode=self.send_to_arduino,
+				plane_w_mm=output_w, 
+				plane_l_mm=output_l,
+				flip_swap_xy=self.flip_swap_xy,
+				flip_invert_x=self.flip_invert_x,
+				flip_invert_y=self.flip_invert_y)
 
 	def _is_in_bounds(self, x_mm, y_mm):
 		"""Check if coordinates are within the plane bounds"""
@@ -565,11 +602,27 @@ class CameraWorker(QtCore.QThread):
 					"ekf_pred": None,
 					"ekf_state": None,
 					"trajectory_px": None,
+					"state": None,
 					"debug": {} if self.save_detection_debug else None
 				}
 				debug_dict = {} if self.save_detection_debug else None
 
-				if self.track:
+				if self.drop_test_mode:
+					self._drop_test_tick(depth_u16)
+				
+					if show_bgr is not None and self.view_mode != "Fast":
+						cv2.putText(show_bgr, f"DROPS: {len(self._drop_centroids)}",
+									(8, 18), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (255,255,255), 1, cv2.LINE_AA)
+						for idx, c in enumerate(self._drop_centroids[:4]):
+							x_mm, y_mm = c
+							cv2.putText(show_bgr, f"#{idx+1} x:{x_mm:.1f} y:{y_mm:.1f}",
+										(8, 18 + 14*(idx+1)), cv2.FONT_HERSHEY_SIMPLEX, 0.45, (255,255,255), 1, cv2.LINE_AA)
+
+						if len(self.drop_px) > 0:
+							for (x, y) in self.drop_px:
+								cv2.circle(show_bgr, (int(x), int(y)), 5, (0,0,255), 2)
+				
+				elif self.track:
 					# ---- STATE: IDLE ----
 					if self.det_state == "IDLE":
 						# Reset flight tracking when idle
@@ -582,7 +635,6 @@ class CameraWorker(QtCore.QThread):
 						# try to seed
 						if self.save_detection_debug:
 							debug_dict = {
-								"state": "IDLE",
 								"depth_band": list(self.depth_band),
 								"search_params": {
 									"init_search_circle_px": INIT_SEARCH_CIRCLE_PX,
@@ -623,7 +675,6 @@ class CameraWorker(QtCore.QThread):
 
 						# generous search/tolerance while pending
 						debug_dict = {
-							"state": "PENDING",
 							"prediction": pred,
 							"pos_history": list(self.pos_hist[-1]),
 							"ball_depth_mm": self.ball_depth_mm,
@@ -631,7 +682,7 @@ class CameraWorker(QtCore.QThread):
 							"stages":  []
 						} if self.save_detection_debug else None
 
-						for i in range(3):
+						for i in range(1):
 							stage_debug = {} if debug_dict is not None else None
 
 							search_radius_px=40*(i+1) 
@@ -759,7 +810,6 @@ class CameraWorker(QtCore.QThread):
 								meta["pred_r"] = self.calib_radius_px
 								meta["pred_depth"] = pred_depth_mm
 								debug_dict = {
-									"state": self.det_state,
 									"pos_history": list(self.pos_hist[-1]),
 									"ball_depth": self.ball_depth_mm,
 
@@ -785,8 +835,8 @@ class CameraWorker(QtCore.QThread):
 										
 										# Calculate plane coordinates
 										intercept_uv = (p_hit - self.plane.p0) @ self.plane.R_w
-										x_mm = float(intercept_uv[0]*1000.0 + self.plane.width_m/2)
-										y_mm = float(intercept_uv[1]*1000.0 + self.plane.length_m/2)
+										x_mm = float(intercept_uv[0]*1000.0 + self.plane.width_m*1000/2)
+										y_mm = float(intercept_uv[1]*1000.0 + self.plane.length_m*1000/2)
 										#CHECK THIS
 										
 										# Validate bounds
@@ -808,9 +858,10 @@ class CameraWorker(QtCore.QThread):
 												# Send to IPC (for simulation)
 												if self.itc_pub:
 													try:
+														x_out, y_out = self._apply_axis_flips(x_mm, y_mm)
 														self.itc_pub.publish(
-															x_mm=x_mm,
-															y_mm=y_mm,
+															x_mm=x_out,
+															y_mm=y_out,
 															t_hit_s=float(t_hit),
 															source="tracker"
 														)
@@ -920,6 +971,27 @@ class CameraWorker(QtCore.QThread):
 					# Intercepted, return to "IDLE" after 5 second cool down
 					elif self.det_state == "INTERCEPTED":
 						intercept_time = time.time()
+						
+						# Send final interception message with actual impact timestamp
+						if self.itc_pub and meta.get("intercept_xyz") is not None:
+							try:
+								p_hit = np.array(meta["intercept_xyz"])
+								intercept_uv = (p_hit - self.plane.p0) @ self.plane.R_w
+								x_mm = float(intercept_uv[0]*1000.0)
+								y_mm = float(intercept_uv[2]*1000.0)
+								
+								x_out, y_out = self._apply_axis_flips(x_mm, y_mm)
+								self.itc_pub.publish(
+									x_mm=x_out,
+									y_mm=y_out,
+									t_hit_s=float(meta.get("intercept_t", 0.0)),
+									source="FINAL_IMPACT",
+									impact_timestamp=intercept_time
+								)
+								self.event.emit(f"Final impact at ({x_mm:.1f}, {y_mm:.1f})")
+							except Exception as e:
+								self.event.emit(f"[IPC] final impact publish failed: {e}")
+					
 						self.det_state = "PAUSE"
 						self.validated_detection = False
 						self.tracker_initialized = False
@@ -937,7 +1009,7 @@ class CameraWorker(QtCore.QThread):
 						if time.time() - intercept_time > 5:
 							self.det_state = "IDLE"
 
-					
+					meta["state"] = self.det_state
 					# Continue with prebuffer and review logic...
 					self._prebuf.append((depth_u16.copy(), meta.copy()))
 
@@ -1774,6 +1846,157 @@ class CameraWorker(QtCore.QThread):
 		if forward_frac < float(frac_forward): return False
 
 		return True
+	
+	def set_drop_test_mode(self, enabled: bool):
+		self.drop_test_mode = bool(enabled)
+		if enabled:
+			self._drop_recent.clear()
+			self._drop_centroids = []
+			self.drop_px = []
+		# optional: emit empty update so UI can clear view
+		self._emit_drop_update_strict()
+
+	def _project_xyz_to_plane_xy_mm(self, P_cam: np.ndarray):
+		"""
+		Project camera-space point to plane, then convert to local plane (u,v) in mm.
+		Returns (x_mm, y_mm) in your plane's local coordinates.
+		"""
+		if self.plane is None or P_cam is None:
+			return None
+	
+		uvw = (P_cam - self.plane.p0) @ self.plane.R_w
+		# Local “table” X/Y = uvw[0], uvw[1]; convert to millimetres
+		x_mm = float(uvw[0] * 1000.0)
+		y_mm = float(uvw[2] * 1000.0)
+		return (x_mm, y_mm)
+
+	def _drop_try_publish_cluster(self, c):
+		"""
+		Publish cluster centroid once it reaches min size and is in-bounds.
+		"""
+		if c["published"]:
+			return
+		if len(c["pts"]) < self.DROP_MIN_SAMPLES:
+			return
+
+		x_mm, y_mm = c["centroid"]
+		# bounds check on your plane
+		if not self._is_in_bounds(x_mm, y_mm):
+			return
+
+		# Send to GantrySim
+		if self.itc_pub:
+			try:
+				x_out, y_out = self._apply_axis_flips(x_mm, y_mm)
+				# Note: publish signature already used elsewhere for intercept.
+				self.itc_pub.publish(x_mm=x_out, y_mm=y_out, t_hit_s=0.0, source="drop_test")
+				self.event.emit(f"[DROP] Published drop @ ({x_mm:.1f} mm, {y_mm:.1f} mm)")
+				c["published"] = True
+			except Exception as e:
+				self.event.emit(f"[DROP] publish failed: {e}")
+
+	def _drop_test_tick(self, depth_u16):
+		# Reuse your global idle detector (fast blobs inside depth band / ROI).
+		_, xyz_p = self._global_detect(depth_u16)
+		ts = time.time()
+
+		if xyz_p is not None:
+			xy_mm = self._project_xyz_to_plane_xy_mm(xyz_p)
+			if (
+				xy_mm is not None
+				and abs(xy_mm[0]) < 0.65 * self.plane.width_m * 1000.0
+				and abs(xy_mm[1]) < 0.65 * self.plane.length_m * 1000.0
+			):
+				self._drop_recent.append((ts, float(xy_mm[0]), float(xy_mm[1])))
+
+			formed = self._form_drop_cluster(ts)
+			if formed:
+				# publish immediately to GantrySim and mark refractory
+				cx, cy = formed
+				if self.itc_pub:
+					try:
+						x_out, y_out = self._apply_axis_flips(float(cx), float(cy))
+						self.itc_pub.publish(x_mm=x_out, y_mm=y_out, t_hit_s=0.0, source="drop_test")
+						self.event.emit(f"[DROP] Published drop @ ({cx:.1f} mm, {cy:.1f} mm)")
+					except Exception as e:
+						self.event.emit(f"[DROP] publish failed: {e}")
+
+				# keep the UI in sync every tick
+				self._emit_drop_update_strict()
+
+				# Optional pixel overlay of centroids, if you have a world->camera projection handy.
+				# Convert plane-local (mm) → plane coords (m) → world (m). We place centroids ON the plane (u,v, w=0).
+				wrld_xyz = []
+				for c in self._drop_centroids:
+					cx_mm, cy_mm = c
+					# local plane coords in METERS, with w=0 on the plane
+					uvw_local = np.array([cx_mm / 1000.0, 0.0, cy_mm / 1000.0], dtype=float)
+					# plane.R_w should map local->world; p0 is plane origin in world
+					pw = (self.plane.R_w @ uvw_local) + self.plane.p0
+					wrld_xyz.append(pw)
+
+				if not wrld_xyz:
+					return None
+
+				wrld_xyz = np.vstack(wrld_xyz)  # (K,3)
+				self.drop_px = project_points_px(wrld_xyz, self.intrinsics)  # adapt if your function needs camera coords
+
+	def _emit_drop_update_strict(self):
+		# samples = ALL recent points (faint), centroids = bright red
+		if self._drop_recent:
+			smp = np.asarray([[p[1], p[2]] for p in self._drop_recent], dtype=np.float32)
+		else:
+			smp = np.empty((0,2), np.float32)
+		if self._drop_centroids:
+			ctr = np.asarray(self._drop_centroids, dtype=np.float32)
+		else:
+			ctr = np.empty((0,2), np.float32)
+		self.dropUpdate.emit({"samples": smp, "centroids": ctr})
+
+	def _form_drop_cluster(self, now_ts: float):
+		# Debounce
+		if (now_ts - self._drop_last_set_ts) < self.DROP_REFRACTORY_S:
+			return None
+
+		if len(self._drop_recent) < 5:
+			return None
+
+		# Take the last 5 only (most recent last)
+		last5 = list(self._drop_recent)[-4:]
+		t0 = last5[0][0]
+		t4 = last5[-1][0]
+		if (t4 - t0) > self.DROP_TIME_SPAN_S:
+			return None
+
+		# Pairwise distance check within radius
+		R2 = self.DROP_RADIUS_MM * self.DROP_RADIUS_MM
+		for i in range(4):
+			xi, yi = last5[i][1], last5[i][2]
+			for j in range(i+1, 4):
+				dx = xi - last5[j][1]
+				dy = yi - last5[j][2]
+				if (dx*dx + dy*dy) > R2:
+					return None
+
+		# All 5 are tight and recent → accept centroid
+		cx = sum(p[1] for p in last5) / 4.0
+		cy = sum(p[2] for p in last5) / 4.0
+
+		# Maintain ≤ 4 centroids; on 5th, replace nearest
+		if len(self._drop_centroids) < self.DROP_MAX_CLUSTERS:
+			self._drop_centroids.append((cx, cy))
+		else:
+			# replace nearest existing centroid
+			best_i, best_d2 = 0, float('inf')
+			for i, (ux, uy) in enumerate(self._drop_centroids):
+				dd = (cx-ux)*(cx-ux) + (cy-uy)*(cy-uy)
+				if dd < best_d2:
+					best_d2, best_i = dd, i
+			self._drop_centroids[best_i] = (cx, cy)
+
+		self._drop_last_set_ts = now_ts
+		return (cx, cy)
+		
 
 	def _expected_ball_radius_px(self, depth_mm: float) -> float | None:
 		"""Ping-pong radius (mm) -> pixels at given depth (mm)."""
@@ -1818,6 +2041,16 @@ class CameraWorker(QtCore.QThread):
 			self.event.emit(f"Tracker init failed: {e}")
 			return False
 
+	def _apply_axis_flips(self, x_mm: float, y_mm: float):
+		# Swap first, then sign flips
+		if self.flip_swap_xy:
+			x_mm, y_mm = y_mm, x_mm
+		if self.flip_invert_x:
+			x_mm = -x_mm
+		if self.flip_invert_y:
+			y_mm = -y_mm
+		return x_mm, y_mm
+
 	# ---------- Request reconfiguration ----------
 	@QtCore.pyqtSlot(bool, bool, bool)
 	def request_reconfig(self, want_depth: bool, want_rgb: bool, fast_mode: bool):
@@ -1831,6 +2064,21 @@ class CameraWorker(QtCore.QThread):
 			self.req_rgb   = bool(want_rgb)
 		self._reconfig_requested = True
 
+	@QtCore.pyqtSlot(bool)
+	def set_flip_swap_xy(self, on: bool):  
+		self.flip_swap_xy = bool(on)
+		self._emit_drop_update_strict()
+		self.update_sim_ui()
+
+	@QtCore.pyqtSlot(bool)
+	def set_flip_invert_x(self, on: bool): 
+		self.flip_invert_x = bool(on)
+		self._emit_drop_update_strict()
+
+	@QtCore.pyqtSlot(bool)
+	def set_flip_invert_y(self, on: bool): 
+		self.flip_invert_y = bool(on)
+		self._emit_drop_update_strict()
 
 # ========================== GUI main window =======================
 class MainWindow(QtWidgets.QMainWindow):
@@ -1860,6 +2108,12 @@ class MainWindow(QtWidgets.QMainWindow):
 		live_layout = QtWidgets.QVBoxLayout(live_page)
 		live_layout.setContentsMargins(0,0,0,0)
 		live_layout.addWidget(self.video)
+
+		# --- Drop plane plot (2D) ---
+		self.drop_plot = pg.PlotWidget(background='k')
+
+		live_layout.addWidget(self.drop_plot)
+		self.drop_plot.hide()
 		# BLACK background for the left content
 		live_page.setStyleSheet("background:#000;")
 		self.video.setStyleSheet("background:#000;")
@@ -1891,6 +2145,29 @@ class MainWindow(QtWidgets.QMainWindow):
 		root = QtWidgets.QVBoxLayout(panel)
 		root.setContentsMargins(12, 12, 12, 12)
 		root.setSpacing(8)
+
+		# Drop Plot
+		self.drop_plot.setAspectLocked(True)  # 1:1 aspect
+		self.drop_plot.setMenuEnabled(False)
+		self.drop_plot.showGrid(x=True, y=True, alpha=0.2)
+		self.drop_plot.getAxis('left').setPen((200,200,200))
+		self.drop_plot.getAxis('bottom').setPen((200,200,200))
+		self.drop_plot.getAxis('left').setTextPen((220,220,220))
+		self.drop_plot.getAxis('bottom').setTextPen((220,220,220))
+		self.drop_plot.setLabel('bottom', 'Plane X (mm)')
+		self.drop_plot.setLabel('left',   'Plane Y (mm)')
+		self._drop_bounds_item = pg.PlotDataItem(pen=pg.mkPen(150,150,150,180, width=2))
+		self.drop_plot.addItem(self._drop_bounds_item)
+		self._drop_all_item = pg.ScatterPlotItem(size=4,
+												pen=None,
+												brush=pg.mkBrush(255,255,255,70))
+		self.drop_plot.addItem(self._drop_all_item)
+		self._drop_ctr_item = pg.ScatterPlotItem(size=10,
+												pen=pg.mkPen(None),
+												brush=pg.mkBrush(255,0,0,255))
+		self.drop_plot.addItem(self._drop_ctr_item)
+		self.worker.dropUpdate.connect(self.on_drop_update)
+		self._drop_ctr_labels = []
 
 		# Header title with logo in the word
 		spaced = QtWidgets.QHBoxLayout()
@@ -2090,6 +2367,37 @@ class MainWindow(QtWidgets.QMainWindow):
 		ev_layout.addWidget(self.log)
 		root.addWidget(events_card)
 		# root.addItem(QtWidgets.QSpacerItem(0, 0, QtWidgets.QSizePolicy.Minimum, QtWidgets.QSizePolicy.Expanding))
+
+		drop_card = CollapsibleCard("DROP TEST", parent=panel, start_collapsed=True)
+		ev_layout = drop_card.content_layout()
+		drop_card._button.setSizePolicy(QtWidgets.QSizePolicy.Expanding, QtWidgets.QSizePolicy.Fixed)
+		drop_card._button.setStyleSheet(drop_card._button.styleSheet() + " text-align:center;")
+		chk_drop = QtWidgets.QCheckBox("Drop Test")
+		chk_drop.setChecked(False)
+		ev_layout.addWidget(chk_drop)
+
+		# --- In your Drop Test card build code ---
+		row_flip = QtWidgets.QHBoxLayout()
+
+		self.chk_swap = QtWidgets.QCheckBox("Swap X/Y")
+		self.chk_fx   = QtWidgets.QCheckBox("Invert X")
+		self.chk_fy   = QtWidgets.QCheckBox("Invert Y")
+
+		row_flip.addWidget(self.chk_swap)
+		row_flip.addWidget(self.chk_fx)
+		row_flip.addWidget(self.chk_fy)
+		row_flip.addStretch(1)
+
+		ev_layout.addLayout(row_flip)
+
+		# Wire to worker
+		self.chk_swap.toggled.connect(self._on_flip_changed)
+		self.chk_fx.toggled.connect(self._on_flip_changed)
+		self.chk_fy.toggled.connect(self._on_flip_changed)
+
+		root.addWidget(drop_card)
+		chk_drop.toggled.connect(self._on_drop_toggled)
+
 		root.addStretch(1)
 
 		# Put a faint background logo behind everything; expanding events covers it
@@ -2150,6 +2458,108 @@ class MainWindow(QtWidgets.QMainWindow):
 
 		# Start worker
 		self.worker.start()
+	
+	def _on_flip_changed(self, _=None):
+		# Push flags into the worker
+		self.worker.set_flip_swap_xy(self.chk_swap.isChecked())
+		self.worker.set_flip_invert_x(self.chk_fx.isChecked())
+		self.worker.set_flip_invert_y(self.chk_fy.isChecked())
+
+		self._setup_drop_bounds()
+		self._redraw_drop_plot_from_cache()
+		self.worker.update_sim_ui()
+
+	def _on_drop_toggled(self, on: bool):
+		if on:
+			self._setup_drop_bounds()  # uses plane dims known to UI; or call via worker.get_plane_dims()
+			self.drop_plot.show()
+			self.drop_plot.setVisible(True)
+		else:
+			self.drop_plot.hide()
+			self.drop_plot.setVisible(False)
+		self.worker.set_drop_test_mode(on)
+
+	def _apply_flips_to_xy(self, X, Y, flip_tuple=None):
+		# flip_tuple comes from payload; if None, read from checkboxes
+		if flip_tuple is None:
+			swap = self.chk_swap.isChecked()
+			fx   = self.chk_fx.isChecked()
+			fy   = self.chk_fy.isChecked()
+		else:
+			swap, fx, fy = flip_tuple
+
+		if swap:
+			X, Y = Y, X
+		if fx:
+			X = -X
+		if fy:
+			Y = -Y
+		return X, Y
+
+	def _setup_drop_bounds(self):
+		# plane dims in mm
+		W = float(self.worker.plane.width_m)  * 1000.0
+		L = float(self.worker.plane.length_m) * 1000.0
+
+		# read the UI toggle (or use payload flip tuple if you prefer)
+		swap = self.chk_swap.isChecked()
+		if swap:
+			W, L = L, W
+
+		# draw a 0..W by 0..L rectangle
+		bx = np.array([-W/2, W/2, W/2, -W/2, -W/2], float)
+		by = np.array([-L/2, -L/2, L/2, L/2, -L/2], float)
+		self._drop_bounds_item.setData(bx, by)
+
+		# keep the view sane
+		self.drop_plot.setXRange(-W*0.55, W*0.55, padding=0)
+		self.drop_plot.setYRange(-L*0.55, L*0.55, padding=0)
+
+		# (optional) annotate axis label so it's obvious
+		lbl = "Plane X (mm)" + (" [swapped]" if swap else "")
+		self.drop_plot.setLabel('bottom', lbl)
+		self.drop_plot.setLabel('left',   "Plane Y (mm)")
+	
+	def _redraw_drop_plot_from_cache(self, _=None):
+		if getattr(self, "_last_drop_payload", None):
+			# Reuse the latest payload; UI will apply current checkbox flips
+			p = dict(self._last_drop_payload)
+			# override flip in payload with current UI state so redraw uses live buttons
+			p["flip"] = (self.chk_swap.isChecked(), self.chk_fx.isChecked(), self.chk_fy.isChecked())
+			self.on_drop_update(p)
+
+	@QtCore.pyqtSlot(object)
+	def on_drop_update(self, payload):
+		self._last_drop_payload = payload
+
+		smp = payload.get("samples")
+		ctr = payload.get("centroids")
+		flip = payload.get("flip")
+		# Update all-sample scatter
+		if smp is not None and smp.size:
+			Xs, Ys = smp[:,0].copy(), smp[:,1].copy()
+			Xs, Ys = self._apply_flips_to_xy(Xs, Ys, flip)
+			self._drop_all_item.setData(Xs, Ys)
+		else:
+			self._drop_all_item.setData([], [])
+
+		# Clear old labels
+		for it in self._drop_ctr_labels:
+			self.drop_plot.removeItem(it)
+		self._drop_ctr_labels.clear()
+
+		if ctr is not None and ctr.size:
+			Cx, Cy = ctr[:,0].copy(), ctr[:,1].copy()
+			Cx, Cy = self._apply_flips_to_xy(Cx, Cy, flip)
+			self._drop_ctr_item.setData(Cx, Cy)
+			for i, (x, y) in enumerate(zip(Cx[:4], Cy[:4])):
+				lbl = pg.TextItem(text=f"#{i+1} x:{x:.1f} y:{y:.1f}", color=(255,255,255), anchor=(0,1))
+				lbl.setPos(float(x)+6, float(y)+6)
+				self.drop_plot.addItem(lbl)
+				self._drop_ctr_labels.append(lbl)
+		else:
+			self._drop_ctr_item.setData([], [])
+	
 
 	def closeEvent(self, e):
 		self.set_sliders_json()
@@ -2396,7 +2806,7 @@ class MainWindow(QtWidgets.QMainWindow):
 		except Exception:
 			pass
 
-	
+
 	def _open_gantry_wizard(self):
 		self.on_event("Launching Gantry Wizard…")
 		try:

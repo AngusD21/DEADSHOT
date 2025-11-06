@@ -722,7 +722,7 @@ class ReviewWizard(QtWidgets.QWidget):
 		dirs.sort(key=_ctime, reverse=True)
 
 		for d in dirs:
-			if d.name.lower().startswith("awesome"):
+			if d.name.lower().startswith("session"):
 				return d
 
 		return None
@@ -826,7 +826,7 @@ class ReviewWizard(QtWidgets.QWidget):
 		if debug is None:
 			self.lbl_state.setText(f"No debug available.")
 		else:
-			state = debug.get("state", "UNKNOWN")
+			state = m.get("state", "UNKNOWN")
 			self.lbl_state.setText(f"State: {state}")
 
 		mode = self.cmb_colour.currentText()
@@ -905,7 +905,7 @@ class ReviewWizard(QtWidgets.QWidget):
 			depth_mm = depth_u16.astype(np.float32) * scale_mm
 
 			debug = m.get("debug") or {}
-			state = (debug.get("state") or m.get("det_state") or "UNKNOWN")
+			state = m.get("state", "UNKNOWN")
 
 			if state in ["TRACKING", "PENDING"] and debug is not None:
 				if state == "PENDING":
