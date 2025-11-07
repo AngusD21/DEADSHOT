@@ -787,6 +787,15 @@ def depth_px_to_world(depth_u16, x, y, depth_scale, K, k: int = 1):
     # P_w   = cam_to_world(P_cam, R_wc, t_wc)
     return P_cam
 
+def _apply_axis_flips(flip_swap_xy, flip_invert_x, flip_invert_y, x_mm: float, y_mm: float):
+	# Swap first, then sign flips
+	if flip_swap_xy:
+		x_mm, y_mm = y_mm, x_mm
+	if flip_invert_x:
+		x_mm = -x_mm
+	if flip_invert_y:
+		y_mm = -y_mm
+	return x_mm, y_mm
 
 def colourise_depth(depth_u16, depth_scale, clip_mm=(400, 3000), use_auto_percentiles=False):
 
