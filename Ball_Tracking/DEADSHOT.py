@@ -19,7 +19,7 @@ from Ball_Tracking.ekf import KalmanFilter3D, EKF3DDrag, BallisticLSQ, SimpleBal
 from Ball_Tracking.review_wizard import ReviewWizard, ReviewCapture
 from Ball_Tracking.plane_wizard import PlaneSetupWizard, TablePlane
 from Ball_Tracking.graphics_objects import AspectImageView, BackgroundLogo, CollapsibleCard, RangeSlider, _apply_overlays, _apply_rotation, _as_np, _compute_cloud, _hstack_same_height, _map_px_for_display, _valid_frame, apply_dark_theme, make_card, bgr_np_to_qimage, _roi_colouring, qimage_to_bgr_np
-from Ball_Tracking.plane_math import _apply_axis_flips, _roi_mask_extended_h, _roi_mask_points_world, backproject_px_to_cam, depth_px_to_world, overlay_plane_and_roi_on_bgr_po, colourise_depth, plane_poly_px_from_overlay, project_points_px, roi_mask_points_world
+from Ball_Tracking.plane_math import _apply_axis_flips, _roi_mask_extended_h, _roi_mask_points_world, backproject_px_to_cam, depth_px_to_world, overlay_plane_and_roi_on_bgr, overlay_plane_and_roi_on_bgr_po, colourise_depth, plane_poly_px_from_overlay, project_points_px, roi_mask_points_world
 from Communications.ipc import ControlListener, InterceptPublisher, InterceptSender, UiStatusPublisher
 
 # =========================== CONFIG ===========================
@@ -86,7 +86,8 @@ class CameraWorker(QtCore.QThread):
 	camera_ok = QtCore.pyqtSignal(bool)         # camera connection
 	fast_ok = QtCore.pyqtSignal(bool)         	# fast connection
 	rgb_for_wizard = QtCore.pyqtSignal(QtGui.QImage)
-	bgr_for_cali = QtCore.pyqtSignal(object)
+	cali_detection = QtCore.pyqtSignal(tuple)
+	cali_visual = QtCore.pyqtSignal(QtGui.QImage)
 	fast_status = QtCore.pyqtSignal(bool, bool, bool)
 
 	def __init__(self, parent=None):
@@ -225,7 +226,9 @@ class CameraWorker(QtCore.QThread):
 		self.consecutive_descent_frames = 0  # Count frames to confirm descent
 
 		# ----- Drop Test Mode -----
-		self.drop_test_mode = False
+		self.calibration_mode = False
+		self._last_cali_visual_ts = 0.0
+		self._cali_visual_interval = 0.1 
 
 		self.flip_swap_xy  = False   # button 1
 		self.flip_invert_x = False   # button 2
@@ -493,7 +496,7 @@ class CameraWorker(QtCore.QThread):
 				ro = self.roi_dict
 				cloud = self._last_cloud
 
-				if self.view_mode == "Fast" or self.drop_test_mode:
+				if self.view_mode == "Fast" or self.calibration_mode:
 					depth_u16 = np.asanyarray(depth_frame.get_data())
 
 				elif self.view_mode == "Depth":
@@ -584,9 +587,26 @@ class CameraWorker(QtCore.QThread):
 				}
 				debug_dict = {} if self.save_detection_debug else None
 
-				if self.drop_test_mode:
-					depth_u16
-					self.bgr_for_cali.emit(depth_u16)
+				if self.calibration_mode:
+					now = time.time()
+					if now - self._last_cali_visual_ts >= self._cali_visual_interval:
+						self._last_cali_visual_ts = now
+						
+						# Create lightweight visualization
+						# Use a simpler colorization method - avoid _roi_colouring and _apply_overlays
+						d_colored = cv2.applyColorMap(
+							cv2.convertScaleAbs(depth_u16, alpha=255.0/4000.0), 
+							cv2.COLORMAP_JET
+						)
+						d_colored = _apply_overlays(d_colored, self.intrinsics, self.plane, True, False, self.roi_dict)
+						
+						# Add minimal annotations
+						cv2.putText(d_colored, f"CALIBRATION MODE", (8, 18),
+									cv2.FONT_HERSHEY_SIMPLEX, 0.5, (255, 255, 255), 1, cv2.LINE_AA)
+						
+						# Convert to QImage and emit
+						qimg = bgr_np_to_qimage(d_colored)
+						self.cali_visual.emit(qimg)
 				
 				elif self.track:
 					# ---- STATE: IDLE ----
@@ -992,7 +1012,7 @@ class CameraWorker(QtCore.QThread):
 				pend = self.det_state == "PENDING"
 				self.fast_status.emit(True, pend, self.validated_detection)
 			
-			if (show_bgr is not None) and (self.view_mode != "Fast"):
+			if (show_bgr is not None) and (self.view_mode != "Fast") and not self.calibration_mode:
 				now_emit = time.time()
 				if (now_emit - self._last_emit_ts) >= (1.0 / self.display_hz):
 					self._last_emit_ts = now_emit
@@ -1183,6 +1203,9 @@ class CameraWorker(QtCore.QThread):
 			# with self._cloud_lock:
 			# 	self._last_cloud = None
 
+	def set_calibration_mode(self, enabled: bool):
+		"""Enable/disable calibration mode for drop detection"""
+		self.calibration_mode = enabled
 	# ----------- General ---------------
 	def _deproject_pixels(self, xs, ys, z_m):
 		intr = self.intrinsics
@@ -1244,6 +1267,7 @@ class CameraWorker(QtCore.QThread):
 
 		best = None
 		best_xyz = None
+		P_cam = None
 		best_score = 1e9
 		min_circ = 0.2  # same circularity floor you used
 
@@ -1315,8 +1339,22 @@ class CameraWorker(QtCore.QThread):
 				best = ((int(round(cx)), int(round(cy))), int(round(r_fit)), depth_use)
 				best_xyz = P_cam
 				best_score = err
+		
+		if self.calibration_mode and P_cam is not None:
+			# Project to plane coordinates (center-origin mm)
+			xy_mm = self._project_xyz_to_plane_xy_mm(P_cam)
+			if xy_mm is not None:
+				# Emit lightweight detection data (NO IMAGES)
+				self.cali_detection.emit((time.time(), xy_mm[0], xy_mm[1], P_cam))
 
 		return best, best_xyz
+
+	def _project_xyz_to_plane_xy_mm(self, P_cam):
+		"""Project camera XYZ to plane-local XY in millimeters (center-origin)"""
+		if self.plane is None or P_cam is None:
+			return None
+		uvw = (np.asarray(P_cam, float) - self.plane.p0) @ self.plane.R_w
+		return float(uvw[0]*1000.0), float(uvw[2]*1000.0)
 
 	def _tracking_detector_adaptive(self, depth_u16, last_px, prev_xyz, pred_px, depth_mm, pred_depth_mm, base_w, base_h, debug_dict=None):
 		"""
@@ -1921,7 +1959,7 @@ class MainWindow(QtWidgets.QMainWindow):
 		# Page 3: Cali
 		self.cali_wiz = CalibrationWizard(worker=self.worker, parent=self)
 		self.stack.addWidget(self.cali_wiz)
-		self.worker.bgr_for_cali.connect(self.cali_wiz.on_depth_frame)  
+		self.worker.cali_visual.connect(self.cali_wiz.on_visual_frame)  
 
 		# --- Right dock = controls ---
 		dock = QtWidgets.QDockWidget("", self)
@@ -2174,6 +2212,7 @@ class MainWindow(QtWidgets.QMainWindow):
 		self.btn_load_review.clicked.connect(self._enter_review)
 		self.btn_gantry.clicked.connect(self._open_gantry_wizard)
 		self.btn_manip.clicked.connect(self._open_ARM_Wizard)
+		self.cali_wiz.saved.connect(self._cali_saved)
 
 		panel.setFixedWidth(360) 
 
@@ -2311,7 +2350,7 @@ class MainWindow(QtWidgets.QMainWindow):
 
 	def _enter_cali_setup(self):
 		self.worker.track = False
-		self.worker.drop_test_mode = True
+		self.worker.calibration_mode = True
 		self.worker.set_enable_pointcloud(False)
 		self._prev_cloud_stride = self.worker._cloud_stride
 		self._prev_cloud_every  = self.worker._cloud_every
@@ -2328,11 +2367,11 @@ class MainWindow(QtWidgets.QMainWindow):
 		self.on_event("Cali setup: entering")
 	
 	def _cali_saved(self, flips):
-		xy, x, y = flips
+		xy = flips['flip_swap_xy']; x = flips['flip_invert_x']; y = flips['flip_invert_y']
 		self.worker.flip_swap_xy  = xy
 		self.worker.flip_invert_x = x
 		self.worker.flip_invert_y = y
-		self.worker.drop_test_mode = False
+		self.worker.calibration_mode = False
 		self.worker.track = True
 		# restore cloud cadence
 		self.worker._cloud_stride = getattr(self, "_prev_cloud_stride", 4)
