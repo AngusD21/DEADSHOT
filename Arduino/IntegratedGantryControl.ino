@@ -34,8 +34,8 @@ constexpr uint8_t PIN_BTN_A   = 8;
 
 // RGB LED
 constexpr uint8_t PIN_LED_R   = 3;
-constexpr uint8_t PIN_LED_G   = 5;
-constexpr uint8_t PIN_LED_B   = 6;
+constexpr uint8_t PIN_LED_G   = 6;
+constexpr uint8_t PIN_LED_B   = 5;
 
 // Stepper Motors
 constexpr uint8_t PIN_R_PUL   = 10;  // Right motor
@@ -76,17 +76,17 @@ const float STEPS_PER_MM = PULSES_PER_REV / MM_PER_REV;  // 3.333 steps/mm
 const bool USE_CENTER_COORDINATES = true; 
 
 //////////////////// HOMING CONFIGURATION ////////////////////
-float HOMING_BACKOFF_MM = 10.0f;
+float HOMING_BACKOFF_MM = 50.0f;
 
-float MAX_V_HOMING = 100.0f; 
+float MAX_V_HOMING = 80.0f; 
 float MAX_A_HOMING = 500.0f;
 
 float HOMING_SLOW_SPEED = 20.0f; 
 
 //////////////////// WORKSPACE BOUNDS ////////////////////
 
-float MAX_X = 600.0f;                // Maximum X travel (UPDATE THIS)
-float MAX_Y = 700.0f;                // Maximum Y travel (UPDATE THIS)
+float MAX_X = 490.0f;                // Maximum X travel (UPDATE THIS)
+float MAX_Y = 680.0f;                // Maximum Y travel (UPDATE THIS)
 
 // Safety soft limits (set slightly inside hard limits)
 float SOFT_LIMIT_MARGIN = 10.0f;     // Stay 10mm away from edges
@@ -312,151 +312,168 @@ bool checkLimits() {
 }
 
 //////////////////// HOMING SEQUENCE ////////////////////
+
+void performHomingSlowApproach() {
+  Serial.println(F("\n========== HOMING SEQUENCE =========="));
+  mode = MODE_HOMING;
+  setLedByMode();
+  setMotorLimits(MAX_V_HOMING, MAX_A_HOMING);
+  
+  // ===== PHASE 1: X fast seek (toward negative X) =====
+  Serial.println(F("[HOME] X FAST SEEK"));
+  setLedPWM(255, 0, 0);                      // RED: FAST_X
+  stepR.setSpeed(-MAX_V_HOMING * STEPS_PER_MM);
+  stepL.setSpeed(-MAX_V_HOMING * STEPS_PER_MM);
+  while (limX.state) { debounceRead(limX); stepR.runSpeed(); stepL.runSpeed(); delay(1); }
+  delay(1050);              
+
+  // ===== FIXED BACKOFF on X (ignore switch state) =====
+  Serial.println(F("[HOME] X BACKOFF FIXED"));
+  setLedPWM(255, 128, 0);                    // ORANGE: BACKOFF_X
+  setMotorLimits(MAX_V_HOMING, MAX_A_HOMING);
+  setCurrentXY(0, currentY);
+  moveToXY(HOMING_BACKOFF_MM, currentY);
+  while (stepR.distanceToGo() != 0 || stepL.distanceToGo() != 0) { stepR.run(); stepL.run(); }
+  delay(1050);                               
+  debounceRead(limX);
+
+  // ===== X slow re-approach =====
+  Serial.println(F("[HOME] X SLOW APPROACH"));
+  setLedPWM(255, 255, 0);                    // YELLOW: SLOW_X
+  stepR.setSpeed(-HOMING_SLOW_SPEED * STEPS_PER_MM);
+  stepL.setSpeed(-HOMING_SLOW_SPEED * STEPS_PER_MM);
+  // Wait until switch PRESSED (active-low typical)     
+  while (limX.state) { debounceRead(limX); stepR.runSpeed(); stepL.runSpeed(); delay(1); }
+  Serial.println(F("  X limit found (slow)"));
+  delay(1050);                               
+
+  // Define X=0 and pull off a fixed distance
+  Serial.println(F("[HOME] X SET ZERO + PULLOFF"));
+  setCurrentXY(0, currentY);
+  moveToXY(HOMING_BACKOFF_MM, currentY);
+  while (stepR.distanceToGo() != 0 || stepL.distanceToGo() != 0) { stepR.run(); stepL.run(); }
+  delay(1000);
+  setCurrentXY(0, currentY);
+  
+  // ===== PHASE 2: Y fast seek =====
+  Serial.println(F("[HOME] Y FAST SEEK"));  
+  setLedPWM(255, 0, 0); 
+  stepR.setSpeed(+MAX_V_HOMING * STEPS_PER_MM);
+  stepL.setSpeed(-MAX_V_HOMING * STEPS_PER_MM);
+  while (limY.state) { debounceRead(limY); stepR.runSpeed(); stepL.runSpeed(); delay(1); }
+  delay(1050);                               
+
+  // ===== FIXED BACKOFF on Y =====
+  Serial.println(F("[HOME] Y BACKOFF FIXED"));
+  setLedPWM(255, 128, 0);
+  setMotorLimits(MAX_V_HOMING, MAX_A_HOMING);
+  setCurrentXY(currentX, 0);
+  moveToXY(currentX, -HOMING_BACKOFF_MM);
+  while (stepR.distanceToGo() != 0 || stepL.distanceToGo() != 0) { stepR.run(); stepL.run(); }
+  delay(1050);                               
+  debounceRead(limY);
+
+  // ===== Y slow re-approach =====
+  Serial.println(F("[HOME] Y SLOW APPROACH"));
+  setLedPWM(255, 255, 0);
+  stepR.setSpeed(+HOMING_SLOW_SPEED * STEPS_PER_MM);
+  stepL.setSpeed(-HOMING_SLOW_SPEED * STEPS_PER_MM);
+  // Wait until switch PRESSED (active-low typical)       
+  while (limY.state) { debounceRead(limY); stepR.runSpeed(); stepL.runSpeed(); delay(1); }
+  Serial.println(F("  Y limit found (slow)"));
+  delay(1050);                               
+
+  // ===== final pull-off =====
+  Serial.println(F("[HOME] FINAL PULLOFF + ORIGIN"));
+  setCurrentXY(currentX, 0);
+  moveToXY(0, HOMING_BACKOFF_MM);
+  while (stepR.distanceToGo() != 0 || stepL.distanceToGo() != 0) { stepR.run(); stepL.run(); }
+  setCurrentXY(0, 0);
+  delay(1050);                               
+
+  // ===== Move to center =====
+  centerX = MAX_X / 2.0f;
+  centerY = MAX_Y / 2.0f;
+  setLedPWM(255, 0, 0);
+  Serial.print(F("[HOME] MOVE TO CENTER (")); Serial.print(centerX); Serial.print(F(", ")); Serial.print(centerY); Serial.println(F(")"));
+  setCurrentXY(0, 0);
+  setMotorLimits(MAX_V_HOMING, MAX_A_HOMING);
+  moveToXY(centerX, centerY);
+  while (stepR.distanceToGo() != 0 || stepL.distanceToGo() != 0) { stepR.run(); stepL.run(); }
+  setCurrentXY(centerX, centerY);
+
+  Serial.println(F("========== HOMING COMPLETE =========="));
+  isHomed = true;
+  mode = MODE_IDLE;
+  setLedByMode();
+  setMotorLimits(MAX_V_MOVE, MAX_A_MOVE);
+}
+
 void performHoming() {
   Serial.println(F("\n========== HOMING SEQUENCE =========="));
   mode = MODE_HOMING;
   setLedByMode();
   setMotorLimits(MAX_V_HOMING, MAX_A_HOMING);
   
-  stepR.enableOutputs();
-  stepL.enableOutputs();
-  
-  // PHASE 1: Move to X limit (negative X direction)
+  // ===== PHASE 1: X fast seek (toward negative X) =====
+  Serial.println(F("[HOME] X FAST SEEK")); 
+  setLedPWM(255, 0, 0);                      // RED: FAST_X
   stepR.setSpeed(-MAX_V_HOMING * STEPS_PER_MM);
   stepL.setSpeed(-MAX_V_HOMING * STEPS_PER_MM);
   while (limX.state) { debounceRead(limX); stepR.runSpeed(); stepL.runSpeed(); delay(1); }
-  stopMotors();
-  delay(200);
+  delay(1050);         
 
-  // 1) BACK OFF UNTIL CLEAR (move away from switch)
-  stepR.setSpeed(+MAX_V_HOMING * STEPS_PER_MM);   // opposite direction
-  stepL.setSpeed(+MAX_V_HOMING * STEPS_PER_MM);
-  while (!limX.state) {                           // stay here while still TRIGGERED
-    debounceRead(limX);
-    stepR.runSpeed(); stepL.runSpeed();
-    delay(1);
-  }
-  stopMotors();
-  delay(100);
-
-  // 2) SLOW RE-APPROACH TOWARD SWITCH
-  stepR.setSpeed(-HOMING_SLOW_SPEED * STEPS_PER_MM);
-  stepL.setSpeed(-HOMING_SLOW_SPEED * STEPS_PER_MM);
-  while (limX.state) {                            // run until trigger
-    debounceRead(limX);
-    stepR.runSpeed(); stepL.runSpeed();
-    delay(1);
-  }
-  stopMotors();
-  Serial.println(F("  X limit found (slow)"));
-  delay(100);
-
-  // 3) DEFINE X=0 AND PULL OFF AT A FIXED DISTANCE
+  // ===== FIXED BACKOFF on X (ignore switch state) =====
+  Serial.println(F("[HOME] X BACKOFF FIXED"));
+  setLedPWM(255, 128, 0);                    // ORANGE: BACKOFF_X
+  setMotorLimits(MAX_V_HOMING, MAX_A_HOMING);
   setCurrentXY(0, currentY);
   moveToXY(HOMING_BACKOFF_MM, currentY);
   while (stepR.distanceToGo() != 0 || stepL.distanceToGo() != 0) { stepR.run(); stepL.run(); }
-  delay(200);
+
+  stepR.setSpeed(0); 
+  stepL.setSpeed(0);
+  delay(1050);                               
+  debounceRead(limX);
+  Serial.println(F("  X limit found"));
   
-  // PHASE 2: Y fast seek (toward the switch)
+  // ===== PHASE 2: Y fast seek =====
+  Serial.println(F("[HOME] Y FAST SEEK"));  
+  setLedPWM(255, 0, 0); 
   stepR.setSpeed(+MAX_V_HOMING * STEPS_PER_MM);
   stepL.setSpeed(-MAX_V_HOMING * STEPS_PER_MM);
   while (limY.state) { debounceRead(limY); stepR.runSpeed(); stepL.runSpeed(); delay(1); }
-  stopMotors();
-  delay(200);
+  delay(1050);                               
 
-  // 1) BACK OFF UNTIL CLEAR
-  stepR.setSpeed(-MAX_V_HOMING * STEPS_PER_MM);
-  stepL.setSpeed(+MAX_V_HOMING * STEPS_PER_MM);
-  while (!limY.state) {                           // still pressed
-    debounceRead(limY);
-    stepR.runSpeed(); stepL.runSpeed();
-    delay(1);
-  }
-  stopMotors();
-  delay(100);
-
-  // 2) SLOW RE-APPROACH
-  stepR.setSpeed(+HOMING_SLOW_SPEED * STEPS_PER_MM);
-  stepL.setSpeed(-HOMING_SLOW_SPEED * STEPS_PER_MM);
-  while (limY.state) {                            // approach until trigger
-    debounceRead(limY);
-    stepR.runSpeed(); stepL.runSpeed();
-    delay(1);
-  }
-  stopMotors();
-  Serial.println(F("  Y limit found (slow)"));
-  delay(100);
-
-  // 3) DEFINE Y=0 AND PULL OFF
+  // ===== FIXED BACKOFF on Y =====
+  Serial.println(F("[HOME] Y BACKOFF FIXED"));
+  setLedPWM(255, 128, 0);
+  setMotorLimits(MAX_V_HOMING, MAX_A_HOMING);
   setCurrentXY(currentX, 0);
-  moveToXY(HOMING_BACKOFF_MM, HOMING_BACKOFF_MM);
+  moveToXY(currentX, -HOMING_BACKOFF_MM);
   while (stepR.distanceToGo() != 0 || stepL.distanceToGo() != 0) { stepR.run(); stepL.run(); }
-  delay(200);
-  
-  // PHASE 3: Move to home position
+  stepR.setSpeed(0); 
+  stepL.setSpeed(0);
+  delay(1050);                               
+  debounceRead(limY);
+
+  // ===== Move to center =====
   centerX = MAX_X / 2.0f;
   centerY = MAX_Y / 2.0f;
-  
-  Serial.print(F("Phase 3: Moving to center ("));
-  Serial.print(centerX);
-  Serial.print(F(", "));
-  Serial.print(centerY);
-  Serial.println(F(")..."));
-  
-  // Set current position as (0, 0) 
+  setLedPWM(255, 0, 0);
+  Serial.print(F("[HOME] MOVE TO CENTER (")); Serial.print(centerX); Serial.print(F(", ")); Serial.print(centerY); Serial.println(F(")"));
   setCurrentXY(0, 0);
-  
-  // Move to center in absolute coordinates
   setMotorLimits(MAX_V_HOMING, MAX_A_HOMING);
   moveToXY(centerX, centerY);
-  
-  while (stepR.distanceToGo() != 0 || stepL.distanceToGo() != 0) {
-    stepR.run();
-    stepL.run();
-  }
-  
-  // Set this as (0, 0) in user coordinates (center)
+  while (stepR.distanceToGo() != 0 || stepL.distanceToGo() != 0) { stepR.run(); stepL.run(); }
   setCurrentXY(centerX, centerY);
-  
+
   Serial.println(F("========== HOMING COMPLETE =========="));
-  Serial.print(F("Home at CENTER: (0, 0) = Physical ("));
-  Serial.print(centerX);
-  Serial.print(F(", "));
-  Serial.print(centerY);
-  Serial.println(F(")"));
-  Serial.print(F("Working area: X=["));
-  Serial.print(-(centerX - SOFT_LIMIT_MARGIN), 0);
-  Serial.print(F(" to +"));
-  Serial.print(centerX - SOFT_LIMIT_MARGIN, 0);
-  Serial.print(F("], Y=["));
-  Serial.print(-(centerY - SOFT_LIMIT_MARGIN), 0);
-  Serial.print(F(" to +"));
-  Serial.print(centerY - SOFT_LIMIT_MARGIN, 0);
-  Serial.println(F("]"));
-  
   isHomed = true;
+  justHomed = true;
   mode = MODE_IDLE;
   setLedByMode();
   setMotorLimits(MAX_V_MOVE, MAX_A_MOVE);
-  
-  // Give limit switches time to settle and clear any bouncing
-  Serial.println(F("Settling limit switches..."));
-  delay(500);
-  
-  // Read and clear limit switch states multiple times
-  for (int i = 0; i < 10; i++) {
-    debounceRead(limX);
-    debounceRead(limY);
-    delay(10);
-  }
-  
-  Serial.print(F("Limit switches cleared: X="));
-  Serial.print(limX.state ? "OK" : "TRIG");
-  Serial.print(F(" Y="));
-  Serial.println(limY.state ? "OK" : "TRIG");
-  Serial.println(F("Ready for operation."));
-  
-  justHomed = true;  // Skip limit check for a moment
 }
 
 //////////////////// STATUS ////////////////////
@@ -479,7 +496,7 @@ void sendStatus() {
   Serial.print(currentX, 1);
   Serial.print(F(","));
   Serial.print(currentY, 1);
-  Serial.print(F("]"));
+  Serial.print(F("]")); 
   
   Serial.print(F(" | Lim: X="));
   Serial.print(limX.state ? "OK" : "TRIG");
@@ -506,26 +523,14 @@ void printHelp() {
   
   Serial.println(F("\nCOMMANDS:"));
   Serial.println(F("  H           - Home the system (REQUIRED FIRST!)"));
-  Serial.println(F("  G,x,y       - Move to X,Y position (mm)"));
+  Serial.println(F("  T,x,y       - Move to X,Y position (mm)"));
   Serial.println(F("  S           - Status report"));
   Serial.println(F("  V           - Verbose pin states"));
   Serial.println(F("  X           - Emergency stop"));
   Serial.println(F("  0           - Clear ESTOP / go IDLE"));
   Serial.println(F("  M           - Enable manual joystick"));
   Serial.println(F("  ?           - This help"));
-  
-  Serial.println(F("\nBOUNDS SETUP PROCEDURE:"));
-  Serial.println(F("  1. Home with 'H'"));
-  Serial.println(F("  2. Move around with 'G,x,y' commands"));
-  Serial.println(F("  3. Find maximum X (move right until near limit)"));
-  Serial.println(F("  4. Find maximum Y (move up until near limit)"));
-  Serial.println(F("  5. Update MAX_X and MAX_Y in code"));
-  Serial.println(F("  6. Re-upload code with correct bounds"));
-  
-  Serial.println(F("\nEXAMPLES:"));
-  Serial.println(F("  G,100,150   → Move to X=100mm, Y=150mm"));
-  Serial.println(F("  G,500,600   → Test near maximum bounds"));
-  Serial.println(F("  G,30,30     → Return to home"));
+
   Serial.println(F("============================================\n"));
 }
 
@@ -534,20 +539,21 @@ void handleCommand(String cmd) {
   cmd.trim();
   cmd.toUpperCase();
   
-  if (cmd.length() == 0) return;
+  if (cmd.length() == 0) { Serial.println(F("ERR,EMPTY")); return; }
   
   // Parse command
   int commaIdx = cmd.indexOf(',');
   String mainCmd = (commaIdx > 0) ? cmd.substring(0, commaIdx) : cmd;
+  if (mode == MODE_HOMING && (mainCmd == "T" || mainCmd == "U")) return;
 
   // Sim-compatible
   if (1) {
     // I      → Idle (stop + stay in IDLE)
     if (mainCmd == "I") {
-      moveToXY(centerX, centerY);
       mode = MODE_MOVING;
+      moveToXY(centerX, centerY);
       setLedByMode();
-      Serial.println(F("[MODE] IDLE"));
+      // Serial.println(F("[MODE] IDLE"));
       return;
     }
 
@@ -809,6 +815,8 @@ void setup() {
   
   mode = MODE_NOT_HOMED;
   setLedByMode();
+
+  Serial.setTimeout(5);
 }
 
 //////////////////// MAIN LOOP ////////////////////
@@ -829,16 +837,24 @@ void loop() {
   }
   
   // Serial commands
-  while (Serial.available()) {
+  while (Serial.available() > 0) {
     char c = (char)Serial.read();
-    if (c == '\n' || c == '\r') {
-      if (rxBuffer.length() > 0) {
+
+    if (c == '\n') {
+      if (rxBuffer.length() > 0) {   // only act on non-empty lines
         handleCommand(rxBuffer);
         rxBuffer = "";
+      } else {
+        // empty line -> ignore
       }
+    } else if (c == '\r') {
+      // ignore CR (Windows line endings send \r\n)
     } else {
       rxBuffer += c;
-      if (rxBuffer.length() > 100) rxBuffer = "";
+      if (rxBuffer.length() > 100) {
+        // overlong/garbage line -> drop it to avoid parser confusion
+        rxBuffer = "";
+      }
     }
   }
   

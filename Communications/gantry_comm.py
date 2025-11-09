@@ -174,3 +174,16 @@ class Gantry:
                     break
                 time.sleep(0.002 if dt > 0.01 else 0.0005)
             self.target(x, y)
+    
+    def poll_print(self, max_lines: int = 20):
+        """Drain and print any pending serial lines from the Arduino (non-blocking)."""
+        for _ in range(max_lines):
+            try:
+                raw = self.ser.readline()  # timeout=0 or very small
+            except Exception:
+                break
+            if not raw:
+                break
+            line = raw.decode("ascii", "ignore").strip()
+            if line:
+                print(f"[HW RX] {line}")

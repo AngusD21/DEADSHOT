@@ -939,7 +939,10 @@ class GantrySim:
 			# print(self.build_status(), flush=True)
 
 		if (self.authority == "SIM" and self.send_arduino and self.hw and (now - self._last_hw_tx) >= self._hw_min_period):
-			
+
+			if self.hw:
+				self.hw.poll_print(10)
+
 			if self._last_mode_sent is None:
 				self._hw_send(f"P,MAX_V,{float(MAX_V_NORMAL):.1f}", force=True)
 				self._hw_send(f"P,MAX_A,{float(MAX_A_NORMAL):.1f}", force=True)
@@ -2150,8 +2153,8 @@ def run_control_panel(sim: GantrySim):
 		row_speed.addWidget(QtWidgets.QLabel("Max speed"))
 		speed_slider = QtWidgets.QSlider(QtCore.Qt.Horizontal)
 		speed_slider.setRange(0, 100)
-		speed_slider.setValue(60)  # default 60%
-		speed_label = QtWidgets.QLabel("60%")
+		speed_slider.setValue(20)  # default 60%
+		speed_label = QtWidgets.QLabel("20%")
 		# speed_slider.setFixedWidth(180)
 		row_speed.addWidget(speed_slider)
 		row_speed.addWidget(speed_label)
