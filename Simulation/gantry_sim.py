@@ -113,7 +113,7 @@ MODE_CIRCLE  = "C"
 MODE_SQUARE  = "S"
 MODE_MOUSE   = "M"
 MODE_STOP    = "X"
-MODE_REHOME  = "R"
+MODE_HOME  = "H"
 
 # ===============================
 # Simulator Core
@@ -195,6 +195,7 @@ class GantrySim:
 		self.last_ctrl_pub = 0.0
 
 		self.send_arduino = False
+		self.centered_hw = True
 		self.prev_targets = deque(maxlen=200)
 		
 		# Store received intercepts for visualization (onion-skin effect)
@@ -255,7 +256,7 @@ class GantrySim:
 		reply = "ACK"
 
 		try:
-			if self.authority == "LIVE" and cmd in (MODE_TARGET, MODE_SMART, MODE_CIRCLE, MODE_SQUARE, MODE_MOUSE, MODE_REHOME):
+			if self.authority == "LIVE" and cmd in (MODE_TARGET, MODE_SMART, MODE_CIRCLE, MODE_SQUARE, MODE_MOUSE, MODE_HOME):
 				reply = "ERR,read_only_in_live"
 				if sock:
 					try: sock.sendall((reply + "\n").encode("utf-8"))
@@ -312,9 +313,9 @@ class GantrySim:
 					self.state.vy = 0.0
 				self.last_cmd_time = now
 
-			elif cmd == MODE_REHOME:
+			elif cmd == MODE_HOME:
 				with self.lock:
-					self.state.mode = MODE_REHOME
+					self.state.mode = MODE_HOME
 				self.last_cmd_time = now
 
 			elif cmd == "P":
@@ -359,6 +360,11 @@ class GantrySim:
 		if self.flip_y:
 			y = self.Y_MAX - y
 		return x, y
+
+	def _hw_xy(self, x, y):
+		if self.centered_hw:
+			return (x - self.X_MAX/2.0, y - self.Y_MAX/2.0)
+		return (x, y)
 	# ---------------------------------
 	# Physics / Motion
 	# ---------------------------------
@@ -464,7 +470,7 @@ class GantrySim:
 		vmax = min(MAX_V_NORMAL, axis_v_cap)
 		amax = MAX_A_FAST if mode == MODE_SMART else MAX_A_NORMAL
 
-		if mode in (MODE_CIRCLE, MODE_SQUARE, MODE_REHOME, MODE_STOP, MODE_IDLE):
+		if mode in (MODE_CIRCLE, MODE_SQUARE, MODE_HOME, MODE_STOP, MODE_IDLE):
 			return [], [], 0.0
 
 		xs = [x]; ys = [y]; t = 0.0
@@ -526,6 +532,15 @@ class GantrySim:
 				self._last_hw_cmd = None
 				self._last_mode_sent = None
 			print("[HW]", self.hw_status)
+			try:
+				# push current sim limits immediately
+				if self.centered_hw:  # (not required; just showing you can gate other init here)
+					pass
+				if hasattr(self.hw, "_enqueue"):
+					self.hw._enqueue(f"P,MAX_V,{float(MAX_V_NORMAL):.1f}", dedupe=False)
+					self.hw._enqueue(f"P,MAX_A,{float(MAX_A_NORMAL):.1f}", dedupe=False)
+			except Exception:
+				pass
 		except Exception as e:
 			with self.lock:
 				self.hw_status = f"Connection Failed."
@@ -616,44 +631,46 @@ class GantrySim:
 				'travel_distance': travel_distance
 			}
 
-	def _hw_send(self, s: str, force=False):
+	def _hw_send(self, s: str, force: bool = False):
+
 		if not self.hw:
 			return
-		if not s.endswith("\n"):
-			s += "\n"
-		if not force and s == self._last_hw_cmd:
+
+		# de-dupe unless forced (callers still rate-limit with _hw_min_period)
+		if not force and s == getattr(self, "_last_hw_cmd", None):
 			return
+
+		line = s if s.endswith("\n") else (s + "\n")
+		sent = False
+
 		try:
-			sent = False
-			# 1) Your wrapper might have one of these
-			if hasattr(self.hw, "send_line"):
-				self.hw.send_line(s)                    # preferred if it exists
-				sent = True
-			elif hasattr(self.hw, "write_line"):
-				self.hw.write_line(s)
-				sent = True
-			elif hasattr(self.hw, "send"):
-				self.hw.send(s)                         # may expect newline included
-				sent = True
-			elif hasattr(self.hw, "write"):
-				self.hw.write(s.encode("ascii", "replace"))
-				sent = True
-			# 2) Or it may expose the underlying pyserial as .ser or .serial
-			elif hasattr(self.hw, "ser") and hasattr(self.hw.ser, "write"):
-				self.hw.ser.write(s.encode("ascii", "replace"))
-				if hasattr(self.hw.ser, "flush"):
-					try: self.hw.ser.flush()
-					except Exception: pass
-				sent = True
-			elif hasattr(self.hw, "serial") and hasattr(self.hw.serial, "write"):
-				self.hw.serial.write(s.encode("ascii", "replace"))
-				if hasattr(self.hw.serial, "flush"):
-					try: self.hw.serial.flush()
-					except Exception: pass
+			# 1) Preferred: non-blocking enqueue API on the comms object
+			if hasattr(self.hw, "_enqueue") and callable(self.hw._enqueue):
+				# Gantry._enqueue(s, dedupe=True/False) handles newline itself
+				self.hw._enqueue(s, dedupe=not force)
 				sent = True
 
+			# 2) Or: push onto a known TX queue attribute
+			elif hasattr(self.hw, "tx_q") and isinstance(self.hw.tx_q, queue.Queue):
+				try:
+					self.hw.tx_q.put_nowait(s)  # enqueue without blocking
+				except queue.Full:
+					# drop the oldest to keep the control path live
+					try:
+						_ = self.hw.tx_q.get_nowait()
+					except Exception:
+						pass
+					try:
+						self.hw.tx_q.put_nowait(s)
+					except Exception:
+						pass
+				sent = True
+
+			# If nothing matched, raise a helpful error
 			if not sent:
-				raise AttributeError("No known send method on Gantry (tried send_line, write_line, send, write, ser.write, serial.write)")
+				raise AttributeError(
+					"No known send method (tried _enqueue, tx_q)"
+				)
 
 			# record + blink
 			self._last_hw_cmd = s
@@ -662,7 +679,7 @@ class GantrySim:
 
 		except Exception as e:
 			self.hw_status = f"TX error: {e}"
-			self.tx_blink_until = time.time() + 0.20   # still blink on attempt
+			self.tx_blink_until = time.time() + 0.20  # still blink on attempt
 			print("[HW] send failed:", e)
 
 	def update(self, dt):
@@ -760,7 +777,7 @@ class GantrySim:
 					self.target[0] = clamp(mx, 0.0, self.X_MAX)
 					self.target[1] = clamp(my, 0.0, self.Y_MAX)
 
-			if st.mode == MODE_REHOME:
+			if st.mode == MODE_HOME:
 				self.target[0] = 0.0
 				self.target[1] = 0.0
 				if close_enough(st.x, 0.0, 0.01) and close_enough(st.y, 0.0, 0.01) and abs(st.vx) < 0.5 and abs(st.vy) < 0.5:
@@ -922,6 +939,10 @@ class GantrySim:
 			# print(self.build_status(), flush=True)
 
 		if (self.authority == "SIM" and self.send_arduino and self.hw and (now - self._last_hw_tx) >= self._hw_min_period):
+			
+			if self._last_mode_sent is None:
+				self._hw_send(f"P,MAX_V,{float(MAX_V_NORMAL):.1f}", force=True)
+				self._hw_send(f"P,MAX_A,{float(MAX_A_NORMAL):.1f}", force=True)
 
 			m = self.state.mode
 			tx, ty = self.target
@@ -931,10 +952,10 @@ class GantrySim:
 					self._hw_send("X", force=True)
 					self._last_mode_sent = MODE_STOP
 
-			elif m == MODE_REHOME:
-				if self._last_mode_sent != MODE_REHOME:
-					self._hw_send("R", force=True)
-					self._last_mode_sent = MODE_REHOME
+			elif m == MODE_HOME:
+				if self._last_mode_sent != MODE_HOME:
+					self._hw_send("H", force=True)
+					self._last_mode_sent = MODE_HOME
 
 			elif m == MODE_IDLE:
 				# Tell Arduino to idle once; don't stream targets in idle
@@ -943,19 +964,20 @@ class GantrySim:
 					self._last_mode_sent = MODE_IDLE
 
 			elif m == MODE_TARGET:
-				self._hw_send(f"T,{tx:.1f},{ty:.1f}")
+				sx, sy = self._hw_xy(tx, ty)
+				self._hw_send(f"T,{sx:.1f},{sy:.1f}")
 				self._last_mode_sent = MODE_TARGET
 
 			elif m == MODE_SMART:
-				# Optional: include vx,vy if you want (Arduino ignores them by default)
-				# Here we just send zeros unless you compute them from schedule slope.
-				self._hw_send(f"U,{tx:.1f},{ty:.1f},0.0,0.0")
+				sx, sy = self._hw_xy(tx, ty)
+				self._hw_send(f"U,{sx:.1f},{sy:.1f},0.0,0.0")
 				self._last_mode_sent = MODE_SMART
 
 			else:
-				# C, S, M: high-level PC-only modes → stream targets as T
-				self._hw_send(f"T,{tx:.1f},{ty:.1f}")
+				sx, sy = self._hw_xy(tx, ty)
+				self._hw_send(f"T,{sx:.1f},{sy:.1f}")
 				self._last_mode_sent = m
+
 			self._last_hw_tx = now
 
 	# def _refresh_plane_dims(self):
@@ -2124,6 +2146,31 @@ def run_control_panel(sim: GantrySim):
 		row_clear.addStretch(1)
 		c_geo.addLayout(row_clear)
 
+		row_speed = QtWidgets.QHBoxLayout()
+		row_speed.addWidget(QtWidgets.QLabel("Max speed"))
+		speed_slider = QtWidgets.QSlider(QtCore.Qt.Horizontal)
+		speed_slider.setRange(0, 100)
+		speed_slider.setValue(60)  # default 60%
+		speed_label = QtWidgets.QLabel("60%")
+		# speed_slider.setFixedWidth(180)
+		row_speed.addWidget(speed_slider)
+		row_speed.addWidget(speed_label)
+		c_geo.addLayout(row_speed)
+
+		def apply_speed_pct(pct: int):
+			# Convert percent → mm/s cap and reflect in sim + Arduino
+			vmax_hw = motor_vmax_mm_s()     # mechanical/top theoretical in sim
+			new_v = max(1.0, (pct / 100.0) * vmax_hw)
+
+			# 1) Update sim’s own limit so path colors/physics match
+			sim.handle_command(f"P,MAX_V,{new_v}")
+
+			# 2) If streaming to Arduino, forward as well (one-shot on change)
+			if sim.send_arduino:
+				sim._hw_send(f"P,MAX_V,{new_v:.1f}", force=True)
+
+		speed_slider.valueChanged.connect(lambda v: (speed_label.setText(f"{v}%"), apply_speed_pct(int(v))))
+
 		root.addWidget(geo_card)
 
 	# ---------- TARGETS & SMART ----------
@@ -2200,7 +2247,7 @@ def run_control_panel(sim: GantrySim):
 
 		add_btn(0, 0, "Idle (I)",   lambda: sim.handle_command(MODE_IDLE))
 		add_btn(0, 1, "Stop (X)",   lambda: sim.handle_command(MODE_STOP))
-		add_btn(1, 0, "Rehome (R)", lambda: sim.handle_command(MODE_REHOME))
+		add_btn(1, 0, "Rehome (R)", lambda: sim.handle_command(MODE_HOME))
 		add_btn(1, 1, "Mouse (M)",  lambda: sim.handle_command(MODE_MOUSE))
 
 		def do_target():
