@@ -11,12 +11,26 @@
   - Limit switches: X-axis (right), Y-axis (bottom)
   - Home position: (30, 30) after backing off from limits
   
+  COORDINATE SYSTEM:
+  - Physical origin (0,0) is at BOTH limit switches (right, bottom)
+  - After homing, gantry backs off to (~10, ~10) then moves to workspace center
+  - Workspace center = (MAX_X/2, MAX_Y/2) in absolute coordinates
+  - If USE_CENTER_COORDINATES = true:
+    * User coordinates are centered at workspace center (0,0) = center
+    * User coordinates range from (-MAX_X/2, -MAX_Y/2) to (+MAX_X/2, +MAX_Y/2)
+    * Internally, all positions stored as ABSOLUTE (0 to MAX_X/Y)
+    * Transforms applied at command input/output boundaries
+  - If USE_CENTER_COORDINATES = false:
+    * User coordinates = absolute coordinates (0 to MAX_X, 0 to MAX_Y)
+  
   SETUP PROCEDURE:
   1. Power on, send 'H' to home
   2. Use 'G,x,y' commands to find maximum bounds
   3. Update MAX_X and MAX_Y in code
   4. Re-upload with correct bounds
 */
+
+//650
 
 #include <AccelStepper.h>
 
@@ -76,24 +90,21 @@ const float STEPS_PER_MM = PULSES_PER_REV / MM_PER_REV;  // 3.333 steps/mm
 const bool USE_CENTER_COORDINATES = true; 
 
 //////////////////// HOMING CONFIGURATION ////////////////////
-float HOMING_BACKOFF_MM = 50.0f;
+float HOMING_BACKOFF_MM = 20.0f;
 
-float MAX_V_HOMING = 80.0f; 
+float MAX_V_HOMING = 60.0f; 
 float MAX_A_HOMING = 500.0f;
-
-float HOMING_SLOW_SPEED = 20.0f; 
 
 //////////////////// WORKSPACE BOUNDS ////////////////////
 
-float MAX_X = 490.0f;                // Maximum X travel (UPDATE THIS)
-float MAX_Y = 680.0f;                // Maximum Y travel (UPDATE THIS)
+float MAX_X = 500.0f;   // physical travel (mm)
+float MAX_Y = 700.0f;   // physical travel (mm)
 
-// Safety soft limits (set slightly inside hard limits)
-float SOFT_LIMIT_MARGIN = 10.0f;     // Stay 10mm away from edges
+// --- Software safety margin (mm) ---
+// This margin keeps the gantry away from the physical limits
+float SOFT_MARGIN = 30.0f;
 
 //////////////////// SPEED LIMITS ////////////////////
-
-
 float MAX_V_MANUAL = 800.0f;         // Joystick control
 float MAX_A_MANUAL = 6000.0f;
 
@@ -168,6 +179,25 @@ const unsigned long STATUS_PERIOD_MS = 1000;
 
 //////////////////// UTILITY FUNCTIONS ////////////////////
 
+// Derived “safe box”
+inline float softMinX() { return SOFT_MARGIN; }
+inline float softMinY() { return SOFT_MARGIN; }
+inline float softMaxX() { return MAX_X - SOFT_MARGIN; }
+inline float softMaxY() { return MAX_Y - SOFT_MARGIN; }
+
+static inline float clampf(float v, float lo, float hi) {
+  return v < lo ? lo : (v > hi ? hi : v);
+}
+
+inline void clampToSoft(float &x, float &y) {
+  const float minX = SOFT_MARGIN;
+  const float minY = SOFT_MARGIN;
+  const float maxX = MAX_X - SOFT_MARGIN;
+  const float maxY = MAX_Y - SOFT_MARGIN;
+  x = constrain(x, minX, maxX);
+  y = constrain(y, minY, maxY);
+}
+
 bool debounceRead(DebouncedInput &d) {
   bool raw = digitalRead(d.pin);
   unsigned long now = millis();
@@ -216,24 +246,20 @@ void updateCurrentPosition() {
 }
 
 // Set target position and move there
-void moveToXY(float x, float y) {
+void moveToXY(float sx, float sy, bool clamp=true) {
   // Apply soft limits
-  x = constrain(x, 0, MAX_X - SOFT_LIMIT_MARGIN);
-  y = constrain(y, 0, MAX_Y - SOFT_LIMIT_MARGIN);
-  
-  targetX = x;
-  targetY = y;
+  if (clamp) clampToSoft(sx, sy);
   
   long stepsR, stepsL;
-  xyToMotorSteps(x, y, stepsR, stepsL);
+  xyToMotorSteps(sx, sy, stepsR, stepsL);
   
   stepR.moveTo(stepsR);
   stepL.moveTo(stepsL);
   
   Serial.print(F("MOVE: X="));
-  Serial.print(x, 2);
+  Serial.print(sx, 2);
   Serial.print(F(" Y="));
-  Serial.print(y, 2);
+  Serial.print(sy, 2);
   Serial.print(F(" (R="));
   Serial.print(stepsR);
   Serial.print(F(" L="));
@@ -313,169 +339,86 @@ bool checkLimits() {
 
 //////////////////// HOMING SEQUENCE ////////////////////
 
-void performHomingSlowApproach() {
-  Serial.println(F("\n========== HOMING SEQUENCE =========="));
-  mode = MODE_HOMING;
-  setLedByMode();
-  setMotorLimits(MAX_V_HOMING, MAX_A_HOMING);
-  
-  // ===== PHASE 1: X fast seek (toward negative X) =====
-  Serial.println(F("[HOME] X FAST SEEK"));
-  setLedPWM(255, 0, 0);                      // RED: FAST_X
-  stepR.setSpeed(-MAX_V_HOMING * STEPS_PER_MM);
-  stepL.setSpeed(-MAX_V_HOMING * STEPS_PER_MM);
-  while (limX.state) { debounceRead(limX); stepR.runSpeed(); stepL.runSpeed(); delay(1); }
-  delay(1050);              
-
-  // ===== FIXED BACKOFF on X (ignore switch state) =====
-  Serial.println(F("[HOME] X BACKOFF FIXED"));
-  setLedPWM(255, 128, 0);                    // ORANGE: BACKOFF_X
-  setMotorLimits(MAX_V_HOMING, MAX_A_HOMING);
-  setCurrentXY(0, currentY);
-  moveToXY(HOMING_BACKOFF_MM, currentY);
-  while (stepR.distanceToGo() != 0 || stepL.distanceToGo() != 0) { stepR.run(); stepL.run(); }
-  delay(1050);                               
-  debounceRead(limX);
-
-  // ===== X slow re-approach =====
-  Serial.println(F("[HOME] X SLOW APPROACH"));
-  setLedPWM(255, 255, 0);                    // YELLOW: SLOW_X
-  stepR.setSpeed(-HOMING_SLOW_SPEED * STEPS_PER_MM);
-  stepL.setSpeed(-HOMING_SLOW_SPEED * STEPS_PER_MM);
-  // Wait until switch PRESSED (active-low typical)     
-  while (limX.state) { debounceRead(limX); stepR.runSpeed(); stepL.runSpeed(); delay(1); }
-  Serial.println(F("  X limit found (slow)"));
-  delay(1050);                               
-
-  // Define X=0 and pull off a fixed distance
-  Serial.println(F("[HOME] X SET ZERO + PULLOFF"));
-  setCurrentXY(0, currentY);
-  moveToXY(HOMING_BACKOFF_MM, currentY);
-  while (stepR.distanceToGo() != 0 || stepL.distanceToGo() != 0) { stepR.run(); stepL.run(); }
-  delay(1000);
-  setCurrentXY(0, currentY);
-  
-  // ===== PHASE 2: Y fast seek =====
-  Serial.println(F("[HOME] Y FAST SEEK"));  
-  setLedPWM(255, 0, 0); 
-  stepR.setSpeed(+MAX_V_HOMING * STEPS_PER_MM);
-  stepL.setSpeed(-MAX_V_HOMING * STEPS_PER_MM);
-  while (limY.state) { debounceRead(limY); stepR.runSpeed(); stepL.runSpeed(); delay(1); }
-  delay(1050);                               
-
-  // ===== FIXED BACKOFF on Y =====
-  Serial.println(F("[HOME] Y BACKOFF FIXED"));
-  setLedPWM(255, 128, 0);
-  setMotorLimits(MAX_V_HOMING, MAX_A_HOMING);
-  setCurrentXY(currentX, 0);
-  moveToXY(currentX, -HOMING_BACKOFF_MM);
-  while (stepR.distanceToGo() != 0 || stepL.distanceToGo() != 0) { stepR.run(); stepL.run(); }
-  delay(1050);                               
-  debounceRead(limY);
-
-  // ===== Y slow re-approach =====
-  Serial.println(F("[HOME] Y SLOW APPROACH"));
-  setLedPWM(255, 255, 0);
-  stepR.setSpeed(+HOMING_SLOW_SPEED * STEPS_PER_MM);
-  stepL.setSpeed(-HOMING_SLOW_SPEED * STEPS_PER_MM);
-  // Wait until switch PRESSED (active-low typical)       
-  while (limY.state) { debounceRead(limY); stepR.runSpeed(); stepL.runSpeed(); delay(1); }
-  Serial.println(F("  Y limit found (slow)"));
-  delay(1050);                               
-
-  // ===== final pull-off =====
-  Serial.println(F("[HOME] FINAL PULLOFF + ORIGIN"));
-  setCurrentXY(currentX, 0);
-  moveToXY(0, HOMING_BACKOFF_MM);
-  while (stepR.distanceToGo() != 0 || stepL.distanceToGo() != 0) { stepR.run(); stepL.run(); }
-  setCurrentXY(0, 0);
-  delay(1050);                               
-
-  // ===== Move to center =====
-  centerX = MAX_X / 2.0f;
-  centerY = MAX_Y / 2.0f;
-  setLedPWM(255, 0, 0);
-  Serial.print(F("[HOME] MOVE TO CENTER (")); Serial.print(centerX); Serial.print(F(", ")); Serial.print(centerY); Serial.println(F(")"));
-  setCurrentXY(0, 0);
-  setMotorLimits(MAX_V_HOMING, MAX_A_HOMING);
-  moveToXY(centerX, centerY);
-  while (stepR.distanceToGo() != 0 || stepL.distanceToGo() != 0) { stepR.run(); stepL.run(); }
-  setCurrentXY(centerX, centerY);
-
-  Serial.println(F("========== HOMING COMPLETE =========="));
-  isHomed = true;
-  mode = MODE_IDLE;
-  setLedByMode();
-  setMotorLimits(MAX_V_MOVE, MAX_A_MOVE);
-}
-
 void performHoming() {
   Serial.println(F("\n========== HOMING SEQUENCE =========="));
   mode = MODE_HOMING;
   setLedByMode();
   setMotorLimits(MAX_V_HOMING, MAX_A_HOMING);
-  
-  // ===== PHASE 1: X fast seek (toward negative X) =====
-  Serial.println(F("[HOME] X FAST SEEK")); 
-  setLedPWM(255, 0, 0);                      // RED: FAST_X
+
+  // ===== PHASE 1: X FAST SEEK (toward negative X) =====
+  Serial.println(F("[HOME] X FAST SEEK"));
+  setLedPWM(255, 0, 0);
   stepR.setSpeed(-MAX_V_HOMING * STEPS_PER_MM);
   stepL.setSpeed(-MAX_V_HOMING * STEPS_PER_MM);
   while (limX.state) { debounceRead(limX); stepR.runSpeed(); stepL.runSpeed(); delay(1); }
-  delay(1050);         
+  // We are ON the X switch now -> define X=0 here
+  // IMPORTANT: Also set Y=0 since limit switches define the physical origin (0,0)
+  updateCurrentPosition();
+  setCurrentXY(0.0f, 0.0f);
+  delay(100);
 
-  // ===== FIXED BACKOFF on X (ignore switch state) =====
-  Serial.println(F("[HOME] X BACKOFF FIXED"));
-  setLedPWM(255, 128, 0);                    // ORANGE: BACKOFF_X
+  // ===== X BACKOFF (AWAY from switch) =====
+  setLedPWM(255, 128, 0);
   setMotorLimits(MAX_V_HOMING, MAX_A_HOMING);
-  setCurrentXY(0, currentY);
-  moveToXY(HOMING_BACKOFF_MM, currentY);
+  moveToXY(HOMING_BACKOFF_MM, currentY, false);
   while (stepR.distanceToGo() != 0 || stepL.distanceToGo() != 0) { stepR.run(); stepL.run(); }
+  stepR.setSpeed(0); stepL.setSpeed(0);
+  delay(100);
+  // Refresh currentX so subsequent moves don't use stale 0
+  updateCurrentPosition();
 
-  stepR.setSpeed(0); 
-  stepL.setSpeed(0);
-  delay(1050);                               
-  debounceRead(limX);
-  Serial.println(F("  X limit found"));
-  
-  // ===== PHASE 2: Y fast seek =====
-  Serial.println(F("[HOME] Y FAST SEEK"));  
-  setLedPWM(255, 0, 0); 
+  // ===== PHASE 2: Y FAST SEEK =====
+  Serial.println(F("[HOME] Y FAST SEEK"));
+  setLedPWM(255, 0, 0);
   stepR.setSpeed(+MAX_V_HOMING * STEPS_PER_MM);
   stepL.setSpeed(-MAX_V_HOMING * STEPS_PER_MM);
   while (limY.state) { debounceRead(limY); stepR.runSpeed(); stepL.runSpeed(); delay(1); }
-  delay(1050);                               
+  // We are ON the Y switch now -> define Y=0 here
+  updateCurrentPosition();
+  setCurrentXY(currentX, 0.0f);
+  delay(100);
 
-  // ===== FIXED BACKOFF on Y =====
+  // ===== Y BACKOFF (AWAY from switch) =====
   Serial.println(F("[HOME] Y BACKOFF FIXED"));
   setLedPWM(255, 128, 0);
   setMotorLimits(MAX_V_HOMING, MAX_A_HOMING);
-  setCurrentXY(currentX, 0);
-  moveToXY(currentX, -HOMING_BACKOFF_MM);
+  // Use the refreshed currentX (HOMING_BACKOFF_MM) so we don't drag X back to 0
+  updateCurrentPosition();
+  moveToXY(currentX, HOMING_BACKOFF_MM, false);   // +Y away from switch (flip sign if needed)
   while (stepR.distanceToGo() != 0 || stepL.distanceToGo() != 0) { stepR.run(); stepL.run(); }
-  stepR.setSpeed(0); 
-  stepL.setSpeed(0);
-  delay(1050);                               
+  stepR.setSpeed(0); stepL.setSpeed(0);
+  delay(1000);
+  debounceRead(limX);
   debounceRead(limY);
+  updateCurrentPosition();
+  
+  // ===== VERIFY POSITION AFTER BACKOFF =====
+  Serial.print(F("[VERIFY] Position after backoff: X="));
+  Serial.print(currentX, 2);
+  Serial.print(F(" Y="));
+  Serial.print(currentY, 2);
+  Serial.print(F(" (Expected: ~"));
+  Serial.print(HOMING_BACKOFF_MM, 1);
+  Serial.print(F(", ~"));
+  Serial.print(HOMING_BACKOFF_MM, 1);
+  Serial.println(F(")"));
 
-  // ===== Move to center =====
-  centerX = MAX_X / 2.0f;
-  centerY = MAX_Y / 2.0f;
+  // ===== MOVE TO CENTER =====
+  centerX = MAX_X * 0.5f;
+  centerY = MAX_Y * 0.5f;
   setLedPWM(255, 0, 0);
   Serial.print(F("[HOME] MOVE TO CENTER (")); Serial.print(centerX); Serial.print(F(", ")); Serial.print(centerY); Serial.println(F(")"));
-  setCurrentXY(0, 0);
-  setMotorLimits(MAX_V_HOMING, MAX_A_HOMING);
+  setMotorLimits(MAX_V_MOVE, MAX_A_MOVE);
   moveToXY(centerX, centerY);
   while (stepR.distanceToGo() != 0 || stepL.distanceToGo() != 0) { stepR.run(); stepL.run(); }
-  setCurrentXY(centerX, centerY);
 
   Serial.println(F("========== HOMING COMPLETE =========="));
   isHomed = true;
   justHomed = true;
   mode = MODE_IDLE;
   setLedByMode();
-  setMotorLimits(MAX_V_MOVE, MAX_A_MOVE);
+  
 }
-
 //////////////////// STATUS ////////////////////
 void sendStatus() {
   updateCurrentPosition();
@@ -488,15 +431,24 @@ void sendStatus() {
   Serial.print(F(" | Homed: "));
   Serial.print(isHomed ? "YES" : "NO");
   
-  Serial.print(F(" | X="));
-  Serial.print(userX, 2);
-  Serial.print(F(" Y="));
-  Serial.print(userY, 2);
-  Serial.print(F(" [Abs: "));
-  Serial.print(currentX, 1);
-  Serial.print(F(","));
-  Serial.print(currentY, 1);
-  Serial.print(F("]")); 
+  if (USE_CENTER_COORDINATES) {
+    // When using centered coordinates, show both user (centered) and absolute
+    Serial.print(F(" | Pos(user): X="));
+    Serial.print(userX, 2);
+    Serial.print(F(" Y="));
+    Serial.print(userY, 2);
+    Serial.print(F(" [Abs: "));
+    Serial.print(currentX, 1);
+    Serial.print(F(","));
+    Serial.print(currentY, 1);
+    Serial.print(F("]"));
+  } else {
+    // When not using centered coordinates, show absolute only
+    Serial.print(F(" | Pos(abs): X="));
+    Serial.print(currentX, 2);
+    Serial.print(F(" Y="));
+    Serial.print(currentY, 2);
+  }
   
   Serial.print(F(" | Lim: X="));
   Serial.print(limX.state ? "OK" : "TRIG");
@@ -522,7 +474,7 @@ void printHelp() {
   Serial.println(F("mm"));
   
   Serial.println(F("\nCOMMANDS:"));
-  Serial.println(F("  H           - Home the system (REQUIRED FIRST!)"));
+  Serial.println(F("  H           - Home the system (finds physical limits)"));
   Serial.println(F("  T,x,y       - Move to X,Y position (mm)"));
   Serial.println(F("  S           - Status report"));
   Serial.println(F("  V           - Verbose pin states"));
@@ -530,6 +482,12 @@ void printHelp() {
   Serial.println(F("  0           - Clear ESTOP / go IDLE"));
   Serial.println(F("  M           - Enable manual joystick"));
   Serial.println(F("  ?           - This help"));
+  
+  Serial.println(F("\nPARAMETER COMMANDS (P,KEY,VALUE):"));
+  Serial.println(F("  P,MAX_X,val   - Set X workspace size"));
+  Serial.println(F("  P,MAX_Y,val   - Set Y workspace size"));
+  Serial.println(F("  P,SOFT_M,val  - Set soft limit margin"));
+  Serial.println(F("  P,ASSUME_C,1  - Assume already at center (skip homing)"));
 
   Serial.println(F("============================================\n"));
 }
@@ -544,12 +502,18 @@ void handleCommand(String cmd) {
   // Parse command
   int commaIdx = cmd.indexOf(',');
   String mainCmd = (commaIdx > 0) ? cmd.substring(0, commaIdx) : cmd;
-  if (mode == MODE_HOMING && (mainCmd == "T" || mainCmd == "U")) return;
+  if (mode == MODE_HOMING) return;
 
   // Sim-compatible
   if (1) {
+     if (mainCmd == "H") {
+      performHoming();
+      return;
+    }
+    
     // I      → Idle (stop + stay in IDLE)
     if (mainCmd == "I") {
+   
       mode = MODE_MOVING;
       moveToXY(centerX, centerY);
       setLedByMode();
@@ -569,10 +533,10 @@ void handleCommand(String cmd) {
         userToAbsolute(userX, userY, absX, absY);
         
         // Check bounds
-        float minX = SOFT_LIMIT_MARGIN;
-        float maxX = MAX_X - SOFT_LIMIT_MARGIN;
-        float minY = SOFT_LIMIT_MARGIN;
-        float maxY = MAX_Y - SOFT_LIMIT_MARGIN;
+        float minX = SOFT_MARGIN;
+        float maxX = MAX_X - SOFT_MARGIN;
+        float minY = SOFT_MARGIN;
+        float maxY = MAX_Y - SOFT_MARGIN;
         
         if (absX < minX || absX > maxX || absY < minY || absY > maxY) {
           Serial.print(F("WARNING: Position ("));
@@ -602,8 +566,7 @@ void handleCommand(String cmd) {
       }
       return;
     }
-    }
-
+    
     // U,x,y,vx,vy → Follow smart/planned point (ignore vx,vy here)
     if (mainCmd == "U" && commaIdx > 0) {
       // Parse only x,y, ignore trailing fields
@@ -617,37 +580,76 @@ void handleCommand(String cmd) {
       }
     }
 
-    // P,MAX_V,val → Set absolute move speed cap (mm/s)
+    // P,KEY,VAL  → Set parameters
     if (mainCmd == "P") {
       int c2 = cmd.indexOf(',', commaIdx + 1);
       if (c2 > 0) {
         String key = cmd.substring(commaIdx + 1, c2);
         key.toUpperCase();
-        float val = cmd.substring(c2 + 1).toFloat();   // mm/s
+        float val = cmd.substring(c2 + 1).toFloat();
+
         if (key == "MAX_V") {
           MAX_V_MOVE = max(1.0f, val);
-          setMotorLimits(MAX_V_MOVE, MAX_A_MOVE);   // apply NOW
+          setMotorLimits(MAX_V_MOVE, MAX_A_MOVE);
           Serial.print(F("ACK,P,MAX_V,")); Serial.println(MAX_V_MOVE, 1);
           return;
-        }
-        if (key == "MAX_A") {
+        } else if (key == "MAX_A") {
           MAX_A_MOVE = max(100.0f, val);
-          setMotorLimits(MAX_V_MOVE, MAX_A_MOVE);   // apply NOW
+          setMotorLimits(MAX_V_MOVE, MAX_A_MOVE);
           Serial.print(F("ACK,P,MAX_A,")); Serial.println(MAX_A_MOVE, 1);
           return;
+        } else if (key == "MAX_X") {
+          MAX_X = val; 
+          centerX = MAX_X * 0.5f;  // Update center when bounds change
+          Serial.print(F("ACK,P,MAX_X,")); Serial.println(MAX_X, 1);
+          return;
+        } else if (key == "MAX_Y") {
+          MAX_Y = val; 
+          centerY = MAX_Y * 0.5f;  // Update center when bounds change
+          Serial.print(F("ACK,P,MAX_Y,")); Serial.println(MAX_Y, 1);
+          return;
+        } else if (key == "SOFT_M") {
+          SOFT_MARGIN = val;
+          Serial.print(F("ACK,P,SOFT_M,")); Serial.println(SOFT_MARGIN, 1);
+          return;
+        } else if (key == "ASSUME_C") {
+          if (val > 0.5f) {
+            centerX = MAX_X * 0.5f;
+            centerY = MAX_Y * 0.5f;
+            setCurrentXY(centerX, centerY);
+            isHomed = true;
+            justHomed = true;  // Skip limit check initially
+            Serial.print(F("ACK,P,ASSUME_C,1 | Assumed position: ("));
+            Serial.print(centerX, 1);
+            Serial.print(F(","));
+            Serial.print(centerY, 1);
+            Serial.println(F(")"));
+          }
+          return;
         }
+
+        // Unknown key
+        Serial.println(F("ERR,P,unknown_key"));
+        return;
       }
+
+      // Bad syntax (no second comma)
       Serial.println(F("ERR,P,syntax"));
       return;
     }
 
-  // Commands that work without homing
-  if (1) {
-    if (mainCmd == "H") {
-      performHoming();
+    // J - Manual mode
+    if (cmd.startsWith("J")) { 
+      mode = MODE_MANUAL;
+      setLedByMode();
+      Serial.println(F("[MODE] Manual joystick control"));
+      Serial.println(F("Press Button A to return to IDLE"));
       return;
     }
-    
+
+  }
+  // Commands that work without homing
+  if (1) {
     if (mainCmd == "?" || mainCmd == "HELP") {
       printHelp();
       return;
@@ -701,15 +703,6 @@ void handleCommand(String cmd) {
       Serial.println(F("ERROR: ESTOP active. Clear limits and send '0'"));
       return;
     }
-    
-    // M - Manual mode
-    if (mainCmd == "M") {
-      mode = MODE_MANUAL;
-      setLedByMode();
-      Serial.println(F("[MODE] Manual joystick control"));
-      Serial.println(F("Press Button A to return to IDLE"));
-      return;
-    }
   }
   
   Serial.print(F("Unknown command: "));
@@ -717,49 +710,64 @@ void handleCommand(String cmd) {
 }
 
 //////////////////// JOYSTICK CONTROL ////////////////////
+//////////////////// JOYSTICK CONTROL ////////////////////
 void handleJoystick() {
   if (mode != MODE_MANUAL) return;
   if (!isHomed) return;
-  
+
+  // Read stick
   int joyX = analogRead(PIN_JOY_X);
   int joyY = analogRead(PIN_JOY_Y);
-  
   int deltaX = joyX - 512;
   int deltaY = joyY - 512;
-  
+
+  // Deadband
   const int DEADBAND = 50;
   if (abs(deltaX) < DEADBAND) deltaX = 0;
   if (abs(deltaY) < DEADBAND) deltaY = 0;
-  
+
+  // No intent → stop
   if (deltaX == 0 && deltaY == 0) {
     stepR.setSpeed(0);
     stepL.setSpeed(0);
     return;
   }
-  
-  // Convert joystick to XY velocities
-  float velX = deltaX / 512.0f * MAX_V_MANUAL;
-  float velY = deltaY / 512.0f * MAX_V_MANUAL;
-  
-  // Convert XY velocities to motor speeds (H-bot kinematics)
-  // X velocity: Both motors same direction
-  // Y velocity: Motors opposite directions
+
+  // Convert to XY manual velocities (mm/s)
+  float velX = (float)deltaX / 512.0f * MAX_V_MANUAL;
+  float velY = -(float)deltaY / 512.0f * MAX_V_MANUAL;
+
+  // Update our current absolute pos estimate (mm)
+  updateCurrentPosition();
+
+  // Soft bounds (mm)
+  const float minX = SOFT_MARGIN;
+  const float maxX = MAX_X - SOFT_MARGIN;
+  const float minY = SOFT_MARGIN;
+  const float maxY = MAX_Y - SOFT_MARGIN;
+
+  const float EPS = 0.01f;
+
+  // Clamp X component
+  if ((velX < 0 && currentX <= (minX + EPS)) ||
+      (velX > 0 && currentX >= (maxX - EPS))) {
+    velX = 0.0f;
+  }
+  // Clamp Y component
+  if ((velY < 0 && currentY <= (minY + EPS)) ||
+      (velY > 0 && currentY >= (maxY - EPS))) {
+    velY = 0.0f;
+  }
+
+  if (velX == 0.0f && velY == 0.0f) {
+    stepR.setSpeed(0);
+    stepL.setSpeed(0);
+    return;
+  }
+
   float speedR = (velX + velY) * STEPS_PER_MM;
   float speedL = (velX - velY) * STEPS_PER_MM;
-  
-  // Check if we'd hit bounds
-  updateCurrentPosition();
-  
-  // Simple bounds check
-  if ((velX < 0 && currentX <= 0) || (velX > 0 && currentX >= MAX_X)) {
-    speedR = 0;
-    speedL = 0;
-  }
-  if ((velY < 0 && currentY <= 0) || (velY > 0 && currentY >= MAX_Y)) {
-    speedR = 0;
-    speedL = 0;
-  }
-  
+
   stepR.setSpeed(speedR);
   stepL.setSpeed(speedL);
 }
@@ -829,8 +837,14 @@ void loop() {
   // Handle button A
   if (debounceRead(btnA)) {
     if (!btnA.state && mode == MODE_MANUAL) {
+
+      setLedPWM(0, 255, 0);
+      Serial.print(F("[JOY] MOVE TO CENTER (")); Serial.print(centerX); Serial.print(F(", ")); Serial.print(centerY); Serial.println(F(")"));
+      setMotorLimits(MAX_V_MOVE, MAX_A_MOVE);
+      moveToXY(centerX, centerY);
+      while (stepR.distanceToGo() != 0 || stepL.distanceToGo() != 0) { stepR.run(); stepL.run(); }
+
       mode = MODE_IDLE;
-      stopMotors();
       setLedByMode();
       Serial.println(F("[MODE] IDLE"));
     }

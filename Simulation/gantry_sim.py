@@ -70,7 +70,6 @@ DECEL_A_SLOW = 250.0
 
 IDLE_TIMEOUT_S = 1.0
 
-
 DASH_SCALE = 0.15
 DASH_STYLE = (0, (6, 6))
 
@@ -112,6 +111,7 @@ MODE_SMART   = "U"
 MODE_CIRCLE  = "C"
 MODE_SQUARE  = "S"
 MODE_MOUSE   = "M"
+MODE_JOYSTICK   = "J"
 MODE_STOP    = "X"
 MODE_HOME  = "H"
 
@@ -132,7 +132,7 @@ class State:
 
 class GantrySim:
 	def __init__(self):
-		self.X_MAX, self.Y_MAX = load_scene_config()
+		self.X_MAX, self.Y_MAX, self.MARGIN = load_scene_config()
 		self.state = State(x=self.X_MAX/2.0, y=self.Y_MAX/2.0, mode=MODE_IDLE)
 		self.target = [self.state.x, self.state.y]
 		self.lock = threading.Lock()
@@ -152,6 +152,7 @@ class GantrySim:
 		self.CIRCLE_W = 2.0 * math.pi / 10.0 
 
 		self.mouse_inside = False
+		self.mouse_down = False
 		self.mouse_xy = (self.state.x, self.state.y)
 
 		self.smart_active = False
@@ -256,14 +257,14 @@ class GantrySim:
 		reply = "ACK"
 
 		try:
-			if self.authority == "LIVE" and cmd in (MODE_TARGET, MODE_SMART, MODE_CIRCLE, MODE_SQUARE, MODE_MOUSE, MODE_HOME):
+			if self.authority == "LIVE" and cmd in (MODE_TARGET, MODE_SMART, MODE_CIRCLE, MODE_SQUARE, MODE_MOUSE, MODE_HOME, MODE_JOYSTICK):
 				reply = "ERR,read_only_in_live"
 				if sock:
 					try: sock.sendall((reply + "\n").encode("utf-8"))
 					except Exception: pass
 				return
 			
-			if cmd in (MODE_IDLE, MODE_TARGET, MODE_SMART, MODE_CIRCLE, MODE_SQUARE, MODE_MOUSE):
+			if cmd in (MODE_IDLE, MODE_TARGET, MODE_SMART, MODE_CIRCLE, MODE_SQUARE, MODE_MOUSE, MODE_JOYSTICK):
 				if cmd == MODE_SMART:
 					x = float(parts[1]); y = float(parts[2])
 					vx = float(parts[3]); vy = float(parts[4])
@@ -302,6 +303,8 @@ class GantrySim:
 							self.state.mode = MODE_SQUARE
 						elif cmd == MODE_MOUSE:
 							self.state.mode = MODE_MOUSE
+						elif cmd == MODE_JOYSTICK:
+							self.state.mode = MODE_JOYSTICK
 				self.last_cmd_time = now
 
 			elif cmd == MODE_STOP or cmd == "X":
@@ -532,15 +535,6 @@ class GantrySim:
 				self._last_hw_cmd = None
 				self._last_mode_sent = None
 			print("[HW]", self.hw_status)
-			try:
-				# push current sim limits immediately
-				if self.centered_hw:  # (not required; just showing you can gate other init here)
-					pass
-				if hasattr(self.hw, "_enqueue"):
-					self.hw._enqueue(f"P,MAX_V,{float(MAX_V_NORMAL):.1f}", dedupe=False)
-					self.hw._enqueue(f"P,MAX_A,{float(MAX_A_NORMAL):.1f}", dedupe=False)
-			except Exception:
-				pass
 		except Exception as e:
 			with self.lock:
 				self.hw_status = f"Connection Failed."
@@ -688,9 +682,9 @@ class GantrySim:
 			if rcv_st:
 				# Keep plane size in sync (runtime)
 				plane_w = rcv_st.get("plane_w_mm", None)
-				if plane_w: self.X_MAX = plane_w
+				# if plane_w: self.X_MAX = plane_w
 				plane_l = rcv_st.get("plane_l_mm", None)
-				if plane_l: self.Y_MAX = plane_l
+				# if plane_l: self.Y_MAX = plane_l
 
 				new_swap = bool(rcv_st.get("flip_swap_xy", self.swap_xy))
 				new_fx   = bool(rcv_st.get("flip_invert_x", self.flip_x))
@@ -750,10 +744,9 @@ class GantrySim:
 					self.target[1] = self.smart_sched_y[-1] if self.smart_sched_y else st.y
 
 
-			if st.mode == MODE_IDLE:
-				if (time.time() - self.last_cmd_time) > IDLE_TIMEOUT_S:
-					self.target[0] = self.X_MAX/2.0
-					self.target[1] = self.Y_MAX/2.0
+			if st.mode == MODE_IDLE or st.mode == MODE_JOYSTICK:				
+				self.target[0] = self.X_MAX/2.0
+				self.target[1] = self.Y_MAX/2.0
 
 			if st.mode == MODE_CIRCLE:
 				cx, cy = self.circle_center
@@ -941,11 +934,20 @@ class GantrySim:
 		if (self.authority == "SIM" and self.send_arduino and self.hw and (now - self._last_hw_tx) >= self._hw_min_period):
 
 			if self.hw:
-				self.hw.poll_print(10)
+				self.hw.poll_print(1)
 
 			if self._last_mode_sent is None:
-				self._hw_send(f"P,MAX_V,{float(MAX_V_NORMAL):.1f}", force=True)
-				self._hw_send(f"P,MAX_A,{float(MAX_A_NORMAL):.1f}", force=True)
+				for line in [
+					f"P,MAX_V,{MAX_V_NORMAL:.1f}",
+					f"P,MAX_A,{MAX_A_NORMAL:.1f}",
+					f"P,MAX_X,{self.X_MAX:.1f}",
+					f"P,MAX_Y,{self.Y_MAX:.1f}",
+					"P,ASSUME_C,1",
+					f"P,SOFT_M,{self.MARGIN:.1f}",
+					"P,ASSUME_C,1",
+				]:
+					self._hw_send(line, force=True)
+					time.sleep(0.1)
 
 			m = self.state.mode
 			tx, ty = self.target
@@ -975,7 +977,11 @@ class GantrySim:
 				sx, sy = self._hw_xy(tx, ty)
 				self._hw_send(f"U,{sx:.1f},{sy:.1f},0.0,0.0")
 				self._last_mode_sent = MODE_SMART
-
+			
+			elif m == MODE_JOYSTICK:
+				if self._last_mode_sent != MODE_JOYSTICK:
+					self._hw_send("J,0,0")
+					self._last_mode_sent = MODE_JOYSTICK
 			else:
 				sx, sy = self._hw_xy(tx, ty)
 				self._hw_send(f"T,{sx:.1f},{sy:.1f}")
@@ -1425,7 +1431,6 @@ def build_sim_canvas(sim: GantrySim, get_smart_vx, get_smart_vy, get_show_trace,
 	def set_dash_offset(line: Line2D, offset_pts: float):
 		line.set_linestyle((offset_pts, DASH_STYLE[1]))
 
-	# --- mouse handlers (unchanged) ---
 	def on_motion(event):
 		if event.inaxes is not ax or event.xdata is None or event.ydata is None:
 			with sim.lock: sim.mouse_inside = False
@@ -1434,22 +1439,27 @@ def build_sim_canvas(sim: GantrySim, get_smart_vx, get_smart_vy, get_show_trace,
 		inside = (0.0 <= x <= sim.X_MAX) and (0.0 <= y <= sim.Y_MAX)
 		with sim.lock:
 			sim.mouse_inside = inside
-			if inside: sim.mouse_xy = (x, y)
+			if inside and sim.mouse_down: sim.mouse_xy = (x, y)
+
 	def on_leave(_):
 		with sim.lock: sim.mouse_inside = False
-	def on_click(event):
-		if event.inaxes is not ax or event.button != 1 or event.xdata is None or event.ydata is None: return
-		x, y = float(event.xdata), float(event.ydata)
-		if not (0.0 <= x <= sim.X_MAX and 0.0 <= y <= sim.Y_MAX): return
-		mode = sim.state.mode
-		if mode == MODE_SMART:
-			vx = float(get_smart_vx()); vy = float(get_smart_vy())
-			sim.cmd_q.put(f"{MODE_SMART},{x:.3f},{y:.3f},{vx:.3f},{vy:.3f}")
-		elif mode == MODE_TARGET:
-			sim.cmd_q.put(f"{MODE_TARGET},{x:.3f},{y:.3f}")
+
+	def on_press(event):
+		if event.inaxes is not ax: 
+			return
+		if event.button == 1:  # left button
+			with sim.lock: 
+				sim.mouse_down = True
+
+	def on_release(event):
+		if event.button == 1:
+			with sim.lock: 
+				sim.mouse_down = False
+
 	canvas.mpl_connect('motion_notify_event', on_motion)
 	canvas.mpl_connect('figure_leave_event', on_leave)
-	canvas.mpl_connect('button_press_event', on_click)
+	canvas.mpl_connect('button_press_event', on_press)
+	canvas.mpl_connect('button_release_event', on_release)
 
 	# === speed panel: colored line (solid Hermite + dotted tail) ===
 	lc_speed      = LineCollection([], cmap='inferno', norm=speed_norm, linewidths=2.0, alpha=0.95)
@@ -1926,15 +1936,15 @@ def run_control_panel(sim: GantrySim):
 	smart_vy_val = {"v": 200.0}
 
 	# Normal target (T)
-	tgt_x_val    = {"v": 100.0}
-	tgt_y_val    = {"v": 700.0}
+	tgt_x_val    = {"v": 150.0}
+	tgt_y_val    = {"v": 250.0}
 
 	# Smart target (U) — separate from normal target
-	smart_tgt_x_val = {"v": 700.0}
-	smart_tgt_y_val = {"v": 100.0}
+	smart_tgt_x_val = {"v": 150.0}
+	smart_tgt_y_val = {"v": 250.0}
 
-	cx_val       = {"v": sim.X_MAX/2.0}
-	cy_val       = {"v": sim.Y_MAX/2.0}
+	cx_val       = {"v": 0.0}
+	cy_val       = {"v": 0.0}
 	sqw_val      = {"v": min(300.0, sim.X_MAX)}
 	sqh_val      = {"v": min(300.0, sim.Y_MAX)}
 
@@ -1958,13 +1968,23 @@ def run_control_panel(sim: GantrySim):
 
 	def pair_row(label_left, spin_left, label_right, spin_right):
 		row = QtWidgets.QHBoxLayout()
-		row.addStretch(1)
 		row.addWidget(QtWidgets.QLabel(label_left))
 		row.addWidget(spin_left)
 		row.addSpacing(10)
 		row.addWidget(QtWidgets.QLabel(label_right))
 		row.addWidget(spin_right)
 		row.addStretch(1)
+		return row
+	
+	def pair_row_but(label_left, spin_left, label_right, spin_right, button):
+		row = QtWidgets.QHBoxLayout()
+		row.addWidget(QtWidgets.QLabel(label_left))
+		row.addWidget(spin_left)
+		row.addSpacing(10)
+		row.addWidget(QtWidgets.QLabel(label_right))
+		row.addWidget(spin_right)
+		row.addStretch(1)
+		row.addWidget(button)
 		return row
 
 	def pair_label_row(label_left, label_right):
@@ -2034,6 +2054,17 @@ def run_control_panel(sim: GantrySim):
 
 	root.addLayout(row_auth)
 
+	# --- Right sidebar (cards) ---
+	scroll = QtWidgets.QScrollArea()
+	scroll.setWidgetResizable(True)
+	root.addWidget(scroll, 1)
+
+	right_host = QtWidgets.QWidget()
+	right = QtWidgets.QVBoxLayout(right_host)
+	right.setContentsMargins(0,0,0,0)
+	right.setSpacing(12)
+	scroll.setWidget(right_host)
+
 	# ---------- HARDWARE I/O ----------
 	if 1:
 		hw_card = CollapsibleCard("HARDWARE I/O", start_collapsed=True, parent=w)
@@ -2072,7 +2103,7 @@ def run_control_panel(sim: GantrySim):
 		row_port.addWidget(btn_connect); row_port.addWidget(btn_disconnect)
 		c_hw.addLayout(row_port)
 		c_hw.addWidget(status_lbl)
-		root.addWidget(hw_card)
+		right.addWidget(hw_card)
 		_cards_sim_only.append(hw_card)
 
 	# ---------- GEOMETRY & PARAMS ----------
@@ -2174,7 +2205,7 @@ def run_control_panel(sim: GantrySim):
 
 		speed_slider.valueChanged.connect(lambda v: (speed_label.setText(f"{v}%"), apply_speed_pct(int(v))))
 
-		root.addWidget(geo_card)
+		right.addWidget(geo_card)
 
 	# ---------- TARGETS & SMART ----------
 	if 1:
@@ -2183,36 +2214,57 @@ def run_control_panel(sim: GantrySim):
 		tgt_card._button.setStyleSheet(tgt_card._button.styleSheet() + " text-align:center;")
 		c_tgt = tgt_card.content_layout()
 
+		def do_target():
+			x = tgt_x_val["v"]+sim.X_MAX/2; y = tgt_y_val["v"]+sim.Y_MAX/2
+			sim.handle_command(f"{MODE_TARGET},{x},{y}")
+
+		def do_smart():
+			x = smart_tgt_x_val["v"]+sim.X_MAX/2; y = smart_tgt_y_val["v"]+sim.Y_MAX/2
+			vx = smart_vx_val["v"];   vy = smart_vy_val["v"]
+			sim.handle_command(f"{MODE_SMART},{x},{y},{vx},{vy}")
+
+		def do_circle():
+			sim.handle_command(f"{MODE_CIRCLE},{cx_val['v']+sim.X_MAX/2},{cy_val['v']+sim.Y_MAX/2}")
+
+		def do_square():
+			sim.handle_command(f"{MODE_SQUARE},{sqw_val['v']},{sqh_val['v']}")
+
 		# Normal Target (T)
+		c_tgt.addWidget(QtWidgets.QLabel(f'Targets 0 Centred, X: -{sim.X_MAX/2} to {sim.X_MAX/2}, Y: -{sim.Y_MAX/2} to {sim.Y_MAX/2} (mm)'))
 		c_tgt.addWidget(QtWidgets.QLabel('Normal Target'))
-		spin_tx = mk_spin(tgt_x_val, 5.0, 0.0, 10000.0, lambda _: None, decimals=1)
-		spin_ty = mk_spin(tgt_y_val, 5.0, 0.0, 10000.0, lambda _: None, decimals=1)
-		c_tgt.addLayout(pair_row("Target X", spin_tx, "Target Y", spin_ty))
+		spin_tx = mk_spin(tgt_x_val, 5.0, -10000.0, 10000.0, lambda _: None, decimals=1)
+		spin_ty = mk_spin(tgt_y_val, 5.0, -10000.0, 10000.0, lambda _: None, decimals=1)
+		target_b = QtWidgets.QPushButton("Send")
+		target_b.clicked.connect(do_target)
+		c_tgt.addLayout(pair_row_but("X", spin_tx, "Y", spin_ty, target_b))
 
 		# Smart Target (U)
-		c_tgt.addWidget(QtWidgets.QLabel('Smart Target'))
-		spin_stx = mk_spin(smart_tgt_x_val, 5.0, 0.0, 10000.0, lambda _: None, decimals=1)
-		spin_sty = mk_spin(smart_tgt_y_val, 5.0, 0.0, 10000.0, lambda _: None, decimals=1)
-		c_tgt.addLayout(pair_row("Smart Target X", spin_stx, "Smart Target Y", spin_sty))
-
-		# Intercept velocity for Smart (U)
+		c_tgt.addWidget(QtWidgets.QLabel('Smart Target (Set Intercept Velocity)'))
+		spin_stx = mk_spin(smart_tgt_x_val, 5.0, -10000.0, 10000.0, lambda _: None, decimals=1)
+		spin_sty = mk_spin(smart_tgt_y_val, 5.0, -10000.0, 10000.0, lambda _: None, decimals=1)
+		c_tgt.addLayout(pair_row("X", spin_stx, "Y", spin_sty))
 		spin_svx = mk_spin(smart_vx_val, 10.0, -5000.0, 5000.0, lambda _: None, decimals=1)
 		spin_svy = mk_spin(smart_vy_val, 10.0, -5000.0, 5000.0, lambda _: None, decimals=1)
-		c_tgt.addLayout(pair_row("Intercept vx", spin_svx, "Intercept vy", spin_svy))
+		smart_b = QtWidgets.QPushButton("Send Smart")
+		smart_b.clicked.connect(do_smart)
+		c_tgt.addLayout(pair_row_but("vx", spin_svx, "vy", spin_svy, smart_b))
 		
-
 		# ---------- CIRCLE & SQUARE ----------
 		c_tgt.addWidget(QtWidgets.QLabel('Circular Path'))
-		spin_cx = mk_spin(cx_val, 5.0, 0.0, 10000.0, lambda _: None, decimals=1)
-		spin_cy = mk_spin(cy_val, 5.0, 0.0, 10000.0, lambda _: None, decimals=1)
-		c_tgt.addLayout(pair_row("Circle X", spin_cx, "Circle Y", spin_cy))
+		spin_cx = mk_spin(cx_val, 5.0, -10000.0, 10000.0, lambda _: None, decimals=1)
+		spin_cy = mk_spin(cy_val, 5.0, -10000.0, 10000.0, lambda _: None, decimals=1)
+		circle_b = QtWidgets.QPushButton("Run Circle")
+		circle_b.clicked.connect(do_circle)
+		c_tgt.addLayout(pair_row_but("Centre X", spin_cx, "Centre Y", spin_cy, circle_b))
 
-		c_tgt.addWidget(QtWidgets.QLabel('Square Path'))
+		c_tgt.addWidget(QtWidgets.QLabel('Rect Path'))
 		spin_sw = mk_spin(sqw_val, 5.0, 1.0, 10000.0, lambda _: None, decimals=1)
 		spin_sh = mk_spin(sqh_val, 5.0, 1.0, 10000.0, lambda _: None, decimals=1)
-		c_tgt.addLayout(pair_row("Square W", spin_sw, "Square H", spin_sh))
+		square_b = QtWidgets.QPushButton("Run Rect")
+		square_b.clicked.connect(do_square)
+		c_tgt.addLayout(pair_row_but("Width", spin_sw, "Height", spin_sh, square_b))
 
-		root.addWidget(tgt_card)
+		right.addWidget(tgt_card)
 		_cards_sim_only.append(tgt_card)
 
 	# ---------- QUICK TEST ----------
@@ -2234,10 +2286,10 @@ def run_control_panel(sim: GantrySim):
 		btn_cancel = QtWidgets.QPushButton("Cancel Pending Sequence")
 		row_btns = QtWidgets.QHBoxLayout(); row_btns.addWidget(btn_seq); row_btns.addWidget(btn_cancel)
 		c_tests.addLayout(row_btns)
-		root.addWidget(tests_card)
+		right.addWidget(tests_card)
 		_cards_sim_only.append(tests_card)
 
-	root.addStretch(1)
+	right.addStretch(1)
 	for card in (hw_card, geo_card, tgt_card, tests_card):
 		card.setSizePolicy(QtWidgets.QSizePolicy.Preferred, QtWidgets.QSizePolicy.Maximum)
 
@@ -2250,29 +2302,10 @@ def run_control_panel(sim: GantrySim):
 
 		add_btn(0, 0, "Idle (I)",   lambda: sim.handle_command(MODE_IDLE))
 		add_btn(0, 1, "Stop (X)",   lambda: sim.handle_command(MODE_STOP))
-		add_btn(1, 0, "Rehome (R)", lambda: sim.handle_command(MODE_HOME))
+		add_btn(1, 0, "Home (H)", lambda: sim.handle_command(MODE_HOME))
 		add_btn(1, 1, "Mouse (M)",  lambda: sim.handle_command(MODE_MOUSE))
-
-		def do_target():
-			x = tgt_x_val["v"]; y = tgt_y_val["v"]
-			sim.handle_command(f"{MODE_TARGET},{x},{y}")
-
-		def do_smart():
-			x = smart_tgt_x_val["v"]; y = smart_tgt_y_val["v"]
-			vx = smart_vx_val["v"];   vy = smart_vy_val["v"]
-			sim.handle_command(f"{MODE_SMART},{x},{y},{vx},{vy}")
-
-		def do_circle():
-			sim.handle_command(f"{MODE_CIRCLE},{cx_val['v']},{cy_val['v']}")
-
-		def do_square():
-			sim.handle_command(f"{MODE_SQUARE},{sqw_val['v']},{sqh_val['v']}")
-
-		add_btn(2, 0, "Send Target (T)", do_target)
-		add_btn(2, 1, "Send Smart (U)",  do_smart)
-		add_btn(3, 0, "Circle (C)", do_circle)
-		add_btn(3, 1, "Square (S)", do_square)
-		add_btn(4, 0, "Clear Predictions", lambda: sim.clear_received_intercepts())
+		add_btn(2, 0, "Joystick (J)",  lambda: sim.handle_command(MODE_JOYSTICK))
+		add_btn(2, 1, "Clear", lambda: sim.clear_received_intercepts())
 		root.addLayout(grid)
 		_cards_sim_only.append(grid)
 
@@ -2401,17 +2434,17 @@ class MainWindow(QtWidgets.QMainWindow):
 		self._keep = (fig, canvas, dock, panel_widget)
 
 def load_scene_config():
-	cfg_path = pathlib.Path(__file__).resolve().parents[1] / "Ball_Tracking" / "plane_wizard_state.json" 
+	cfg_path = pathlib.Path(__file__).resolve().parents[1] / "Arduino" / "gantry_settings.json" 
 	try:
 		with open(cfg_path, "r", encoding="utf-8") as f:
 			data = json.load(f)
-			plane = data["plane"]
-			X_MAX = plane["width_m"]*1000
-			Y_MAX = plane["length_m"]*1000
+			X_MAX = data["MAX_X"]
+			Y_MAX = data["MAX_Y"]
+			MARGIN = data["MARGIN"]
 	except Exception:
 		pass
 
-	return [X_MAX, Y_MAX]
+	return [X_MAX, Y_MAX, MARGIN]
 
 # ===============================
 # Main

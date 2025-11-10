@@ -489,7 +489,7 @@ class CameraWorker(QtCore.QThread):
 				pass
 
 			# Compose Frames
-			if 1:
+			if depth_frame is not None:
 				show_bgr = None
 				c_bgr = None
 				po = self.plane
@@ -589,21 +589,12 @@ class CameraWorker(QtCore.QThread):
 
 				if self.calibration_mode:
 					now = time.time()
+					self._global_detect(depth_u16=depth_u16)
 					if now - self._last_cali_visual_ts >= self._cali_visual_interval:
 						self._last_cali_visual_ts = now
-						
-						# Create lightweight visualization
-						# Use a simpler colorization method - avoid _roi_colouring and _apply_overlays
-						d_colored = cv2.applyColorMap(
-							cv2.convertScaleAbs(depth_u16, alpha=255.0/4000.0), 
-							cv2.COLORMAP_JET
-						)
-						d_colored = _apply_overlays(d_colored, self.intrinsics, self.plane, True, False, self.roi_dict)
-						
-						# Add minimal annotations
-						cv2.putText(d_colored, f"CALIBRATION MODE", (8, 18),
-									cv2.FONT_HERSHEY_SIMPLEX, 0.5, (255, 255, 255), 1, cv2.LINE_AA)
-						
+
+						d_colored = colourise_depth(depth_u16, self.depth_scale)
+
 						# Convert to QImage and emit
 						qimg = bgr_np_to_qimage(d_colored)
 						self.cali_visual.emit(qimg)
@@ -653,7 +644,6 @@ class CameraWorker(QtCore.QThread):
 							meta["meas_depth"] = depth_mm
 							meta["debug"] = debug_dict 
 							
-
 					# ---- STATE: PENDING (build confidence + initialize EKF) ----
 					elif self.det_state == "PENDING":
 						# pixel-velocity prediction from last 2 positions
@@ -2319,6 +2309,12 @@ class MainWindow(QtWidgets.QMainWindow):
 			self.band_slider.setLowerValue(min_d)
 			self.band_slider.setUpperValue(max_d)
 			self._apply_band_range()
+
+		plane_modifiers = state.get("plane_modifiers", {})
+		if plane_modifiers:
+			self.worker.flip_swap_xy  = plane_modifiers.get("swap_xy", False)
+			self.worker.flip_invert_x = plane_modifiers.get("invert_x", False)
+			self.worker.flip_invert_y = plane_modifiers.get("invert_y", False)
 		
 		print('sent')
 		self.worker.set_send_arduino(self.worker.send_to_arduino)
@@ -2362,6 +2358,7 @@ class MainWindow(QtWidgets.QMainWindow):
 		self.worker.request_reconfig(False, False, True)
 
 		self.cali_wiz._set_worker(self.worker)
+		self.cali_wiz._set_values()
 		self.findChild(QtWidgets.QDockWidget, "rightDock").hide()
 		self.stack.setCurrentWidget(self.cali_wiz)
 		self.on_event("Cali setup: entering")
