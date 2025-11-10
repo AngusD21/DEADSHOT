@@ -574,8 +574,8 @@ class CalibrationWizard(QtWidgets.QWidget):
 	def _plot_targets(self):
 		T = self._targets_np()
 		if T.size:
-			X, Y = self._apply_flips_xy(T[:,0].copy(), T[:,1].copy())
-			self._targets_item.setData(X, Y)
+			# X, Y = self._apply_flips_xy(T[:,0].copy(), T[:,1].copy())
+			self._targets_item.setData(T[:,0], T[:,1])
 		else:
 			self._targets_item.setData([], [])
 

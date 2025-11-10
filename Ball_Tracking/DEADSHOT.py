@@ -812,9 +812,9 @@ class CameraWorker(QtCore.QThread):
 										
 										# Calculate plane coordinates
 										intercept_uv = (p_hit - self.plane.p0) @ self.plane.R_w
-										x_mm = float(intercept_uv[0]*1000.0 + self.plane.width_m*1000/2)
-										y_mm = float(intercept_uv[1]*1000.0 + self.plane.length_m*1000/2)
-										#CHECK THIS
+										x_mm = float(intercept_uv[0]*1000.0 + self.plane.width_m*1000.0/2.0)
+										y_mm = float(intercept_uv[2]*1000.0 + self.plane.length_m*1000.0/2.0)
+										# Coordinates now in absolute workspace frame (0 to MAX_X/Y)
 										
 										meta["intercept_t"] = float(t_hit)
 										meta["intercept_xyz"] = [float(p_hit[0]), float(p_hit[1]), float(p_hit[2])]
@@ -946,8 +946,8 @@ class CameraWorker(QtCore.QThread):
 							try:
 								p_hit = np.array(meta["intercept_xyz"])
 								intercept_uv = (p_hit - self.plane.p0) @ self.plane.R_w
-								x_mm = float(intercept_uv[0]*1000.0)
-								y_mm = float(intercept_uv[2]*1000.0)
+								x_mm = float(intercept_uv[0]*1000.0 + self.plane.width_m*1000.0/2.0)
+								y_mm = float(intercept_uv[2]*1000.0 + self.plane.length_m*1000.0/2.0)
 								
 								x_out, y_out = _apply_axis_flips(self.flip_swap_xy, self.flip_invert_x, self.flip_invert_y, x_mm, y_mm)
 								self.itc_pub.publish(
