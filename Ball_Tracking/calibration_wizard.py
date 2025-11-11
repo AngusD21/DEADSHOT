@@ -21,7 +21,7 @@ class CalibrationWizard(QtWidgets.QWidget):
 		self.worker = worker
 
 		# ---- Drop-test params & state ----
-		self.config_path = (config_path or os.path.join(os.path.dirname(__file__), "plane_wizard_state.json"))
+		self.config_path = "Ball_Tracking/plane_wizard_state.json"
 
 		self.DROP_RADIUS_MM      = 50.0
 		self.DROP_TIME_SPAN_S    = 0.5
@@ -44,6 +44,11 @@ class CalibrationWizard(QtWidgets.QWidget):
 		self.flip_swap_xy  = True
 		self.flip_invert_x = True
 		self.flip_invert_y = True
+
+		self.DROP_MIN_DESCENT_MPS      = 0.6   # require ≥0.6 m/s downward
+		self.DROP_MIN_MONO_FRAC        = 0.75  # ≥75% of consecutive height steps descending
+		self.DROP_MAX_HEIGHT_M         = 3.0   # ignore detections >3m above plane (optional)
+		self.DROP_DESCENT_TOLERANCE_M  = 0.01 
 
 		# --- live plane adjustment state (local u,n,v & yaw about n) ---
 		self._pl_R_base = np.eye(3) 
@@ -243,11 +248,17 @@ class CalibrationWizard(QtWidgets.QWidget):
 			row_tbl.addWidget(self.btn_add); row_tbl.addWidget(self.btn_del); row_tbl.addStretch(1)
 			ev.addLayout(row_tbl)
 
+			# default_targs = [
+			# 	[ 150,-250], 
+			# 	[ 150, 250], 
+			# 	[-150, 250], 
+			# 	[-150,-250]
+			# 	]
 			default_targs = [
-				[ 150,-250], 
-				[ 150, 250], 
-				[-150, 250], 
-				[-150,-250]
+				[ 180,-200], 
+				[ 180, 200], 
+				[-110, 200], 
+				[-110,-200]
 				]
 			self._populate_targets(default_targs)
 
@@ -660,54 +671,6 @@ class CalibrationWizard(QtWidgets.QWidget):
 		return dx, dy, dtheta_deg, rms
 
 
-	# def _update_errors_panel(self):
-	# 	# Work in logical coords (no flips for the math)
-	# 	C = np.asarray(self._drop_centroids, float) if self._drop_centroids else np.empty((0,2), float)
-	# 	T = self._targets_np()
-	# 	if C.size == 0 or T.size == 0:
-	# 		col_dx, col_dy, col_th = self._update_error_plots(0, 0, 0)
-	# 		return
-
-	# 	# Greedy nearest pairing T↔C (fast; ≤4 points)
-	# 	used = set(); pairs=[]
-	# 	for ci in range(len(C)):
-	# 		d2 = np.sum((T - C[ci])**2, axis=1)
-	# 		order = np.argsort(d2)
-	# 		ti = next((k for k in order if k not in used), order[0])
-	# 		used.add(ti); pairs.append((ti, ci))
-	# 		if len(used) == min(len(T), len(C)): break
-
-	# 	if len(pairs) == 0:
-	# 		col_dx, col_dy, col_th = self._update_error_plots(0, 0, 0)
-	# 		return
-
-	# 	Tm = np.asarray([T[i] for i,_ in pairs], float)
-	# 	Cm = np.asarray([C[j] for _,j in pairs], float)
-
-	# 	# Best-fit rigid transform (2D Kabsch)
-	# 	Tbar = Tm.mean(axis=0, keepdims=True)
-	# 	Cbar = Cm.mean(axis=0, keepdims=True)
-	# 	Tc = Tm - Tbar
-	# 	Cc = Cm - Cbar
-	# 	if len(pairs) >= 2:
-	# 		H = Tc.T @ Cc
-	# 		U, _, Vt = np.linalg.svd(H)
-	# 		R = U @ Vt
-	# 		# enforce proper rotation (det=+1)
-	# 		if np.linalg.det(R) < 0:
-	# 			U[:,1] *= -1
-	# 			R = U @ Vt
-	# 	else:
-	# 		R = np.eye(2)
-
-	# 	# signed yaw (rad → deg), translation t so that R*T + t ≈ C
-	# 	yaw = math.atan2(R[1,0], R[0,0])
-	# 	t   = (Cbar.T - R @ Tbar.T).ravel()  # [tx, ty]
-	# 	tx, ty, yaw_deg = float(t[0]), float(t[1]), math.degrees(yaw)
-
-	# 	# Update bar plot + draw vectors on the plane plot
-	# 	col_dx, col_dy, col_th = self._update_error_plots(tx, ty, yaw_deg)
-
 	def _metric_color(self, val, green_thr, red_thr):
 		"""Return an (r,g,b) tuple from green→yellow→red based on |val|."""
 		a = float(abs(val))
@@ -737,7 +700,7 @@ class CalibrationWizard(QtWidgets.QWidget):
 		if self.plane:
 			Wm = self.plane.width_m * 1000.0
 			Lm = self.plane.length_m * 1000.0
-			if abs(x_mm) < 0.65*Wm and abs(y_mm) < 0.65*Lm:
+			if abs(x_mm) < 0.45*Wm and abs(y_mm) < 0.45*Lm:
 				if not (t - self._drop_last_set_ts) < self.DROP_REFRACTORY_S:
 					self._drop_recent.append((t, x_mm, y_mm, xyz_cam))
 					self._maybe_update_active_drop(t, x_mm, y_mm, xyz_cam)
@@ -762,6 +725,11 @@ class CalibrationWizard(QtWidgets.QWidget):
 		if now - self._last_display_time > 0.05:  # 20Hz plot updates
 			self._last_display_time = now
 			self._redraw_plot()
+
+	def _height_above_plane_m(self, Pw):
+		n  = np.asarray(self.plane.n,  float).reshape(3,)
+		p0 = np.asarray(self.plane.p0, float).reshape(3,)
+		return float(np.dot(np.asarray(Pw, float) - p0, n))
 
 	def update_pix(self):
 		if not self._drop_centroids_world or self.plane is None:
@@ -880,16 +848,16 @@ class CalibrationWizard(QtWidgets.QWidget):
 			idx = len(self._drop_centroids)
 			self._drop_centroids.append((cx, cy))
 			self._drop_centroids_world.append(cw)
-		else:
-			d2 = [(cx-u)**2 + (cy-v)**2 for (u,v) in self._drop_centroids]
-			idx = int(np.argmin(d2))
-			self._drop_centroids[idx] = (cx, cy)
-			self._drop_centroids_world[idx] = cw
+		# else:
+		# 	d2 = [(cx-u)**2 + (cy-v)**2 for (u,v) in self._drop_centroids]
+		# 	idx = int(np.argmin(d2))
+		# 	self._drop_centroids[idx] = (cx, cy)
+		# 	self._drop_centroids_world[idx] = cw
 
-		self._active_drop = {
-			"idx": idx, "t_start": now_ts, "t_last": now_ts,
-			"count": 5, "sum_world": cw*5.0, "cx": cx, "cy": cy
-		}
+			self._active_drop = {
+				"idx": idx, "t_start": now_ts, "t_last": now_ts,
+				"count": 5, "sum_world": cw*5.0, "cx": cx, "cy": cy
+			}
 
 		self._drop_recent.clear()     # we manage updates via _active_drop now
 		return (cx, cy)
@@ -987,9 +955,9 @@ class CalibrationWizard(QtWidgets.QWidget):
 			"v":        np.asarray(self.plane.v,  float).tolist(),
 			"width_m":  float(self.pl_size_x),
 			"length_m": float(self.pl_size_z),
-			"local_offsets": [0.0, 0.0, 0.0],  # after bake we reset locals
+			"local_offsets": [0.0, 0.0, 0.0],           # locals are baked, so zeroed
 			"local_yaw_pitch_roll_deg": [0.0, 0.0, 0.0],
-			"visible": bool(True),
+			"visible": True,
 		}
 
 	def _save(self):
@@ -1002,18 +970,11 @@ class CalibrationWizard(QtWidgets.QWidget):
 			"centroids": [list(c) for c in self._drop_centroids],
 		})
 
-		# 2) Bake current locals into base to persist them
-		self._canonicalize_base_from_current()
+		# # 2) Bake current locals into base to persist them
+		# self._canonicalize_base_from_current()
 
-		# 3) Reset locals to zero and reflect to UI
-		self._pl_off_local = np.zeros(3, dtype=float)
-		self._pl_yaw = self._pl_pitch = self._pl_roll = 0.0
-		for sp, val in ((self.sp_lx, 0.0), (self.sp_ly, 0.0), (self.sp_lz, 0.0),
-						(self.sp_yw2, 0.0), (self.sp_pt2, 0.0), (self.sp_rl2, 0.0)):
-			sp.blockSignals(True); sp.setValue(val); sp.blockSignals(False)
-		for s, v2i in ((self.s_lx, self.v2i_lx), (self.s_ly, self.v2i_ly), (self.s_lz, self.v2i_lz),
-					(self.s_yw2, self.v2i_yw2), (self.s_pt2, self.v2i_pt2), (self.s_rl2, self.v2i_rl2)):
-			s.blockSignals(True); s.setValue(v2i(0.0)); s.blockSignals(False)
+		# # 3) Reset locals to zero and reflect to UI
+		
 
 		# 4) Recompute the displayed plane from the baked base (locals=0 now)
 		self._update_plane_from_ui()
@@ -1030,12 +991,22 @@ class CalibrationWizard(QtWidgets.QWidget):
 										"invert_x": self.flip_invert_x,
 										"invert_y": self.flip_invert_y}
 
+			print(state)
 			with open(self.config_path, "w", encoding="utf-8") as f:
 				json.dump(state, f, indent=2)
 			QtWidgets.QToolTip.showText(self.mapToGlobal(QtCore.QPoint(0,0)),
 										f"Saved config → {os.path.basename(self.config_path)}")
 		except Exception as e:
 			QtWidgets.QMessageBox.warning(self, "Save error", f"Could not write config:\n{e}")
+		
+		self._pl_off_local = np.zeros(3, dtype=float)
+		self._pl_yaw = self._pl_pitch = self._pl_roll = 0.0
+		for sp, val in ((self.sp_lx, 0.0), (self.sp_ly, 0.0), (self.sp_lz, 0.0),
+						(self.sp_yw2, 0.0), (self.sp_pt2, 0.0), (self.sp_rl2, 0.0)):
+			sp.blockSignals(True); sp.setValue(val); sp.blockSignals(False)
+		for s, v2i in ((self.s_lx, self.v2i_lx), (self.s_ly, self.v2i_ly), (self.s_lz, self.v2i_lz),
+					(self.s_yw2, self.v2i_yw2), (self.s_pt2, self.v2i_pt2), (self.s_rl2, self.v2i_rl2)):
+			s.blockSignals(True); s.setValue(v2i(0.0)); s.blockSignals(False)
 
 	def _set_values(self):
 		self.flip_swap_xy  = self.worker.flip_swap_xy 
