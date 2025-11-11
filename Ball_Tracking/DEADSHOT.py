@@ -20,11 +20,12 @@ from Ball_Tracking.review_wizard import ReviewWizard, ReviewCapture
 from Ball_Tracking.plane_wizard import PlaneSetupWizard, TablePlane
 from Ball_Tracking.graphics_objects import AspectImageView, BackgroundLogo, CollapsibleCard, RangeSlider, _apply_overlays, _apply_rotation, _as_np, _compute_cloud, _hstack_same_height, _map_px_for_display, _valid_frame, apply_dark_theme, make_card, bgr_np_to_qimage, _roi_colouring, qimage_to_bgr_np
 from Ball_Tracking.plane_math import _apply_axis_flips, _roi_mask_extended_h, _roi_mask_points_world, backproject_px_to_cam, depth_px_to_world, overlay_plane_and_roi_on_bgr, overlay_plane_and_roi_on_bgr_po, colourise_depth, plane_poly_px_from_overlay, project_points_px, roi_mask_points_world
-from Communications.ipc import ControlListener, InterceptPublisher, InterceptSender, UiStatusPublisher
+from Communications.ipc import ControlListener, InterceptPublisher, UiStatusPublisher
+from Communications.gantry_comm import Gantry
 
 # =========================== CONFIG ===========================
 SEND_TO_ARDUINO_DEFAULT = False
-SERIAL_PORT = "COM6"
+SERIAL_PORT = "COM3"
 SERIAL_BAUD = 115200
 
 # Catch plane (n·p + d = 0)
@@ -149,9 +150,23 @@ class CameraWorker(QtCore.QThread):
 		self.itc_pub = InterceptPublisher() if InterceptPublisher else None
 		self.last_pub_ts = 0.0
 
-		# Arduino sender (toggle from UI)
+		# Arduino direct communication (mimics simulator setup)
 		self.send_to_arduino = SEND_TO_ARDUINO_DEFAULT
-		self.serial_sender = InterceptSender(self.send_to_arduino, SERIAL_PORT, SERIAL_BAUD)
+		self.hw = None
+		self.hw_port = SERIAL_PORT
+		self.hw_baud = SERIAL_BAUD
+		self._last_hw_tx = 0.0
+		self._hw_min_period = 1.0 / 60.0  # 60Hz max send rate
+		self._last_hw_cmd = None
+		self._hw_initialized = False
+		
+		# Try to connect to Arduino if send_to_arduino is enabled
+		if self.send_to_arduino:
+			try:
+				self._connect_arduino()
+			except Exception as e:
+				print(f"[HW] Initial Arduino connection failed: {e}")
+		
 		self.status_pub = UiStatusPublisher()
 
 		# RealSense pipeline
@@ -238,15 +253,117 @@ class CameraWorker(QtCore.QThread):
 	# ---------- Public setters from UI ----------
 
 	def set_send_arduino(self, enabled: bool):
+		"""Toggle Arduino direct communication"""
 		self.send_to_arduino = bool(enabled)
-		# reopen serial if needed
+		
+		if self.send_to_arduino:
+			# Connect to Arduino
+			try:
+				self._connect_arduino()
+			except Exception as e:
+				print(f"[HW] Connection failed: {e}")
+				self.send_to_arduino = False
+		else:
+			# Disconnect from Arduino
+			self._disconnect_arduino()
+		
+		self.update_sim_ui(self.flip_swap_xy, self.flip_invert_x, self.flip_invert_y)
+	
+	def _connect_arduino(self):
+		"""Connect to Arduino using Gantry communication class"""
 		try:
-			self.serial_sender.close()
+			if self.hw and hasattr(self.hw, "close"):
+				self.hw.close()
 		except Exception:
 			pass
-		self.serial_sender = InterceptSender(self.send_to_arduino, SERIAL_PORT, SERIAL_BAUD)
-
-		self.update_sim_ui(self.flip_swap_xy, self.flip_invert_x, self.flip_invert_y)
+		
+		self.hw = Gantry(port=self.hw_port, baud=self.hw_baud)
+		self._hw_initialized = False
+		print(f"[HW] Connected to Arduino: {self.hw_port} @ {self.hw_baud}")
+	
+	def _disconnect_arduino(self):
+		"""Disconnect from Arduino"""
+		try:
+			if self.hw and hasattr(self.hw, "close"):
+				self.hw.close()
+		except Exception:
+			pass
+		self.hw = None
+		self._hw_initialized = False
+		print("[HW] Disconnected from Arduino")
+	
+	def _initialize_arduino(self):
+		"""Send initial configuration to Arduino (workspace dimensions, etc)"""
+		if not self.hw or not self.plane:
+			return
+		
+		# Convert plane dimensions to mm
+		max_x = self.plane.width_m * 1000.0
+		max_y = self.plane.length_m * 1000.0
+		margin = 30.0  # Safety margin
+		
+		init_commands = [
+			f"P,MAX_X,{max_x:.1f}",
+			f"P,MAX_Y,{max_y:.1f}",
+			f"P,SOFT_M,{margin:.1f}",
+			"P,ASSUME_C,1",  # Assume centered position after homing
+		]
+		
+		for cmd in init_commands:
+			try:
+				self._hw_send(cmd, force=True)
+				time.sleep(0.05)  # Small delay between commands
+			except Exception as e:
+				print(f"[HW] Init command failed '{cmd}': {e}")
+		
+		self._hw_initialized = True
+		print(f"[HW] Arduino initialized: workspace {max_x:.0f}×{max_y:.0f}mm")
+	
+	def _hw_send(self, cmd: str, force: bool = False):
+		"""Send command to Arduino (mimics simulator's _hw_send)"""
+		if not self.hw:
+			return
+		
+		# De-duplicate unless forced
+		if not force and cmd == self._last_hw_cmd:
+			return
+		
+		line = cmd if cmd.endswith("\n") else (cmd + "\n")
+		
+		try:
+			# Use the Gantry communication interface
+			if hasattr(self.hw, "_enqueue") and callable(self.hw._enqueue):
+				self.hw._enqueue(cmd, dedupe=not force)
+			elif hasattr(self.hw, "tx_q"):
+				import queue
+				try:
+					self.hw.tx_q.put_nowait(cmd)
+				except queue.Full:
+					# Drop oldest and retry
+					try:
+						self.hw.tx_q.get_nowait()
+						self.hw.tx_q.put_nowait(cmd)
+					except Exception:
+						pass
+			else:
+				# Fallback: direct write if available
+				if hasattr(self.hw, "write"):
+					self.hw.write(line.encode('utf-8'))
+			
+			self._last_hw_cmd = cmd
+			
+		except Exception as e:
+			print(f"[HW] Send failed: {e}")
+	
+	def _workspace_to_centered(self, x_mm, y_mm):
+		"""Convert workspace absolute coords (0 to MAX) to Arduino centered coords (-MAX/2 to +MAX/2)"""
+		if not self.plane:
+			return x_mm, y_mm
+		
+		center_x = self.plane.width_m * 1000.0 / 2.0
+		center_y = self.plane.length_m * 1000.0 / 2.0
+		
+		return (x_mm - center_x, y_mm - center_y)
 		
 	def update_sim_ui(self, xy, x, y):
 
@@ -842,9 +959,31 @@ class CameraWorker(QtCore.QThread):
 													except Exception as e:
 														self.event.emit(f"[IPC] publish failed: {e}")
 												
-												# Send to Arduino (if enabled)
-												if self.send_to_arduino:
-													self.serial_sender.send(p_hit[0], p_hit[1], t_hit)
+												# Send to Arduino (if enabled) with proper format and rate limiting
+												if self.send_to_arduino and self.hw and (now - self._last_hw_tx) >= self._hw_min_period:
+													try:
+														# Initialize Arduino on first send
+														if not self._hw_initialized:
+															self._initialize_arduino()
+														
+														# Apply axis flips to get final coordinates
+														x_out, y_out = _apply_axis_flips(self.flip_swap_xy, self.flip_invert_x, self.flip_invert_y, x_mm, y_mm)
+														
+														# Convert from workspace absolute (0 to MAX) to Arduino centered (-MAX/2 to +MAX/2)
+														x_centered, y_centered = self._workspace_to_centered(x_out, y_out)
+														
+														# Send using Smart target command (U) for time-aligned intercept
+														# Format: U,x,y,vx,vy (we send 0 velocity since Arduino will compute approach)
+														cmd = f"U,{x_centered:.1f},{y_centered:.1f},0.0,0.0"
+														self._hw_send(cmd)
+														self._last_hw_tx = now
+														
+														# Poll for Arduino responses
+														if hasattr(self.hw, 'poll_print'):
+															self.hw.poll_print(1)
+														
+													except Exception as e:
+														self.event.emit(f"[HW] Arduino send failed: {e}")
 						else:
 							# No EKF yet, use simple prediction
 							pred_px = self.fallback_pixel_vel()
@@ -1034,7 +1173,13 @@ class CameraWorker(QtCore.QThread):
 		except Exception:
 			pass
 		self._close_camera()
-		self.serial_sender.close()
+		
+		# Disconnect Arduino if connected
+		if self.hw:
+			try:
+				self._disconnect_arduino()
+			except Exception as e:
+				print(f"[HW] Disconnect error: {e}")
 
 	# ---------- RealSense init ----------
 	def _open_camera(self, want_depth: bool, want_rgb: bool):
