@@ -178,7 +178,7 @@ class CameraWorker(QtCore.QThread):
 
 		# EKF & detection state
 		self.detector_mode = "Standard"
-		self.predictor_mode = "polyfit"  # Options: "kf_linear", "kf_nodrag", "ekf_quadratic", "lsq"
+		self.predictor_mode = "ekf_quadratic"  # Options: "kf_linear", "kf_nodrag", "ekf_quadratic", "lsq"
 		self.tracker = None
 		self.tracker_observations = deque(maxlen=32)
 		self.validated_detection = False
@@ -210,9 +210,9 @@ class CameraWorker(QtCore.QThread):
 		
 		# Flight phase timing constraints
 		self.phase_start_time = {}        # Track when each phase started
-		self.MAX_ASCENDING_TIME = 0.7     # Max time in ascending (seconds)
-		self.MAX_APEX_TIME = 0.3          # Max time at apex (seconds)
-		self.MAX_DESCENDING_TIME = 0.7    # Max time in descending (seconds)
+		self.MAX_ASCENDING_TIME = 0.8     # Max time in ascending (seconds)
+		self.MAX_APEX_TIME = 0.5          # Max time at apex (seconds)
+		self.MAX_DESCENDING_TIME = 0.8    # Max time in descending (seconds)
 		self.MIN_POSITION_CHANGE = 0.02   # Min movement in 0.2s (meters)
 		self.last_position_check_time = 0.0
 		self.last_position_check_xyz = None
@@ -245,9 +245,9 @@ class CameraWorker(QtCore.QThread):
 		self._last_cali_visual_ts = 0.0
 		self._cali_visual_interval = 0.1 
 
-		self.flip_swap_xy  = False   # button 1
-		self.flip_invert_x = False   # button 2
-		self.flip_invert_y = False   # button 3
+		self.flip_swap_xy  = True   # button 1
+		self.flip_invert_x = True   # button 2
+		self.flip_invert_y = True   # button 3
 
 
 	# ---------- Public setters from UI ----------
@@ -601,9 +601,9 @@ class CameraWorker(QtCore.QThread):
 					# Fill holes (in depth space)
 					if self.hole_fill:
 						depth_frame = self.hole_fill.process(depth_frame)
+
 			except Exception as e:
-				# If filtering fails, continue with raw frame
-				pass
+				print('Filtering failed :(')
 
 			# Compose Frames
 			if depth_frame is not None:
@@ -929,8 +929,8 @@ class CameraWorker(QtCore.QThread):
 										
 										# Calculate plane coordinates
 										intercept_uv = (p_hit - self.plane.p0) @ self.plane.R_w
-										x_mm = float(intercept_uv[0]*1000.0 + self.plane.width_m*1000.0/2.0)
-										y_mm = float(intercept_uv[2]*1000.0 + self.plane.length_m*1000.0/2.0)
+										x_mm = float(intercept_uv[0]*1000.0)
+										y_mm = float(intercept_uv[2]*1000.0)
 										# Coordinates now in absolute workspace frame (0 to MAX_X/Y)
 										
 										meta["intercept_t"] = float(t_hit)
@@ -945,6 +945,13 @@ class CameraWorker(QtCore.QThread):
 												if self.itc_pub:
 													try:
 														x_out, y_out = _apply_axis_flips(self.flip_swap_xy, self.flip_invert_x, self.flip_invert_y, x_mm, y_mm)
+														
+														self.last_pub_ts = now
+														self.last_descent_send_time = now
+														if not self.first_descent_sent:
+															self.first_descent_sent = True
+															self.event.emit(f"First descent intercept: ({x_mm:.1f}, {y_mm:.1f})")
+														
 														self.itc_pub.publish(
 															x_mm=x_out,
 															y_mm=y_out,
@@ -2223,7 +2230,7 @@ class MainWindow(QtWidgets.QMainWindow):
 			self.on_event(f"Detector mode → {mode}")
 		
 		def _apply_predictor_mode(_=None):
-			mode = _PRED_MAP_UI2CODE.get(self.cb_predictor.currentText(), "kf_linear")
+			mode = _PRED_MAP_UI2CODE.get(self.cb_predictor.currentText(), "EKF (Quadratic Drag)")
 			if getattr(self, "worker", None):
 				self.worker.predictor_mode = mode
 			self.on_event(f"Predictor mode → {mode}")
@@ -2460,6 +2467,9 @@ class MainWindow(QtWidgets.QMainWindow):
 			self.worker.flip_swap_xy  = plane_modifiers.get("swap_xy", False)
 			self.worker.flip_invert_x = plane_modifiers.get("invert_x", False)
 			self.worker.flip_invert_y = plane_modifiers.get("invert_y", False)
+			print(self.worker.flip_swap_xy,
+			self.worker.flip_invert_x,
+			self.worker.flip_invert_y)
 		
 		print('sent')
 		self.worker.set_send_arduino(self.worker.send_to_arduino)
@@ -2513,6 +2523,9 @@ class MainWindow(QtWidgets.QMainWindow):
 		self.worker.flip_swap_xy  = xy
 		self.worker.flip_invert_x = x
 		self.worker.flip_invert_y = y
+		print(self.worker.flip_swap_xy,
+			self.worker.flip_invert_x,
+			self.worker.flip_invert_y)
 		self.worker.calibration_mode = False
 		self.worker.track = True
 		# restore cloud cadence
@@ -2769,19 +2782,6 @@ class MainWindow(QtWidgets.QMainWindow):
 				"border: 1px solid #440000; "
 				"}"
 			)
-	
-def _cov3x3(R_in):
-    R = np.asarray(R_in, float)
-    if R.ndim == 1 and R.shape[0] == 3:
-        return np.diag(R)
-    if R.ndim == 2 and R.shape == (3, 3):
-        return R
-    raise ValueError(f"R must be length-3 or 3x3; got shape {R.shape}")
-
-# def predict_radius(calib_r_px, calib_depth_mm, current_depth_mm):
-# 	if current_depth_mm <= 0 or calib_depth_mm is None or calib_r_px is None:
-# 		return int(calib_r_px or INIT_SEARCH_CIRCLE_PX)
-# 	return int(calib_r_px * (calib_depth_mm / current_depth_mm))
 
 
 def main():
