@@ -193,6 +193,7 @@ class GantrySim:
 		self.ctrl_pub = ControlPublisher()
 		self.itc_sub  = InterceptSubscriber()
 		self.authority = "SIM"   # default master
+		self._last_authority = self.authority
 		self.last_ctrl_pub = 0.0
 
 		self.send_arduino = False
@@ -545,15 +546,24 @@ class GantrySim:
 	def disconnect_hw(self):
 		with self.lock:
 			try:
-				if self.hw and hasattr(self.hw, "close"):
-					self.hw.close()
-			except Exception:
-				pass
-			self.hw = None
-			self.hw_status = "Disconnected"
-			self._last_hw_cmd = None
-			self._last_mode_sent = None
+				if self.hw:
+					try:
+						if hasattr(self.hw, "close"):
+							self.hw.close()
+					except Exception:
+						pass
+					try:
+						if hasattr(self.hw, "serial") and getattr(self.hw.serial, "is_open", False):
+							self.hw.serial.close()
+					except Exception:
+						pass
+			finally:
+				self.hw = None
+				self.hw_status = "Disconnected"
+				self._last_hw_cmd = None
+				self._last_mode_sent = None
 		print("[HW] Disconnected")
+
 
 	def clear_received_intercepts(self):
 		"""Clear all received intercept predictions from visualization"""
@@ -701,11 +711,21 @@ class GantrySim:
 					self.flip_x, self.flip_y = new_fx, new_fy
 
 				# Auto-mirror: if Deadshot is sending to Arduino, sim becomes mirror
-				if bool(rcv_st.get("send_to_arduino", False)):
+				if bool(rcv_st.get("send_to_arduino", False) or rcv_st.get("mirror_mode", False)):
 					self.authority = "LIVE"
 					self.send_arduino = False
 				else:
 					self.authority = "SIM"
+
+				# If authority changed, handle transitions (e.g., free the serial port when going LIVE)
+				if getattr(self, "_last_authority", None) != self.authority:
+					try:
+						if self.authority == "LIVE":
+							print("[SIM] Switching to LIVE (mirror) — disconnecting hardware so Deadshot can take over")
+							self.disconnect_hw()
+					except Exception as e:
+						print("[SIM] Transition hook failed:", e)
+					self._last_authority = self.authority
 
 			st = self.state
 

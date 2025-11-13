@@ -97,12 +97,12 @@ float MAX_A_HOMING = 500.0f;
 
 //////////////////// WORKSPACE BOUNDS ////////////////////
 
-float MAX_X = 500.0f;   // physical travel (mm)
-float MAX_Y = 700.0f;   // physical travel (mm)
+float MAX_X = 560.0f;   // physical travel (mm)
+float MAX_Y = 640.0f;   // physical travel (mm)
 
 // --- Software safety margin (mm) ---
 // This margin keeps the gantry away from the physical limits
-float SOFT_MARGIN = 30.0f;
+float SOFT_MARGIN = 20.0f;
 
 //////////////////// SPEED LIMITS ////////////////////
 float MAX_V_MANUAL = 800.0f;         // Joystick control

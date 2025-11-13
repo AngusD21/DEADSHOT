@@ -248,18 +248,18 @@ class CalibrationWizard(QtWidgets.QWidget):
 			row_tbl.addWidget(self.btn_add); row_tbl.addWidget(self.btn_del); row_tbl.addStretch(1)
 			ev.addLayout(row_tbl)
 
-			# default_targs = [
-			# 	[ 150,-250], 
-			# 	[ 150, 250], 
-			# 	[-150, 250], 
-			# 	[-150,-250]
-			# 	]
 			default_targs = [
-				[ 180,-200], 
-				[ 180, 200], 
-				[-110, 200], 
-				[-110,-200]
+				[ 150,-250], 
+				[ 150, 250], 
+				[-150, 250], 
+				[-150,-250]
 				]
+			# default_targs = [
+			# 	[ 180,-200], 
+			# 	[ 180, 200], 
+			# 	[-110, 200], 
+			# 	[-110,-200]
+			# 	]
 			self._populate_targets(default_targs)
 
 			ev.addWidget(QtWidgets.QLabel("Detected drops (mm):"))

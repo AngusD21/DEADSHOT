@@ -207,8 +207,8 @@ def _fit_plane_svd(pts: np.ndarray):
 	_, _, Vt = np.linalg.svd(P, full_matrices=False)
 	n = Vt[-1]
 	n = n / np.linalg.norm(n)
-	# Make normal point "up-ish" for consistency
-	if n[1] < 0:
+	# Make normal point 'down', seems to align best with camera.
+	if n[1] > 0:
 		n = -n
 	d = -float(n @ c)
 	h = P @ n

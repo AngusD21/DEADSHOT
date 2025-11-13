@@ -83,6 +83,7 @@ WIZARD_W = "Assets/WIZARD_W.png"
 class CameraWorker(QtCore.QThread):
 	frame = QtCore.pyqtSignal(QtGui.QImage)     # live frame for display
 	status = QtCore.pyqtSignal(str)             # status line
+	arduino_status = QtCore.pyqtSignal(str) 
 	event = QtCore.pyqtSignal(str)              # log events
 	camera_ok = QtCore.pyqtSignal(bool)         # camera connection
 	fast_ok = QtCore.pyqtSignal(bool)         	# fast connection
@@ -249,17 +250,31 @@ class CameraWorker(QtCore.QThread):
 		self.flip_invert_x = True   # button 2
 		self.flip_invert_y = True   # button 3
 
+		# --- I/O metrics & polling ---
+		self._poll_timer = QtCore.QTimer(self)
+		self._poll_timer.setInterval(50)  # 20 Hz
+		self._poll_timer.timeout.connect(self._poll_arduino)
+		self._poll_timer.start()
+
+		self._last_q_ts = 0.0
+		self._io_rate_ts = time.time()
+		self._tx_since = 0
+		self._rx_since = 0
+		self._io_tx_rate = 0.0
+		self._io_rx_rate = 0.0
+		self._last_q_latency_ms = None
+
 
 	# ---------- Public setters from UI ----------
 
-	def set_send_arduino(self, enabled: bool):
+	def set_send_arduino(self, port_in=None, baud_in=None):
 		"""Toggle Arduino direct communication"""
-		self.send_to_arduino = bool(enabled)
+		self.send_to_arduino = True
 		
 		if self.send_to_arduino:
 			# Connect to Arduino
 			try:
-				self._connect_arduino()
+				self._connect_arduino(port_in, baud_in)
 			except Exception as e:
 				print(f"[HW] Connection failed: {e}")
 				self.send_to_arduino = False
@@ -269,7 +284,7 @@ class CameraWorker(QtCore.QThread):
 		
 		self.update_sim_ui(self.flip_swap_xy, self.flip_invert_x, self.flip_invert_y)
 	
-	def _connect_arduino(self):
+	def _connect_arduino(self, port_in=None, baud_in=None):
 		"""Connect to Arduino using Gantry communication class"""
 		try:
 			if self.hw and hasattr(self.hw, "close"):
@@ -277,48 +292,92 @@ class CameraWorker(QtCore.QThread):
 		except Exception:
 			pass
 		
-		self.hw = Gantry(port=self.hw_port, baud=self.hw_baud)
+		if port_in is not None and baud_in is not None:
+			self.hw = Gantry(port=port_in, baud=baud_in)
+		else:
+			self.hw = Gantry(port=self.hw_port, baud=self.hw_baud)
 		self._hw_initialized = False
 		print(f"[HW] Connected to Arduino: {self.hw_port} @ {self.hw_baud}")
 	
 	def _disconnect_arduino(self):
-		"""Disconnect from Arduino"""
+		"""Hard-close the serial port and drop the wrapper so the SIM can connect."""
 		try:
-			if self.hw and hasattr(self.hw, "close"):
-				self.hw.close()
-		except Exception:
-			pass
-		self.hw = None
-		self._hw_initialized = False
-		print("[HW] Disconnected from Arduino")
-	
-	def _initialize_arduino(self):
-		"""Send initial configuration to Arduino (workspace dimensions, etc)"""
-		if not self.hw or not self.plane:
-			return
-		
-		# Convert plane dimensions to mm
-		max_x = self.plane.width_m * 1000.0
-		max_y = self.plane.length_m * 1000.0
-		margin = 30.0  # Safety margin
-		
-		init_commands = [
-			f"P,MAX_X,{max_x:.1f}",
-			f"P,MAX_Y,{max_y:.1f}",
-			f"P,SOFT_M,{margin:.1f}",
-			"P,ASSUME_C,1",  # Assume centered position after homing
-		]
-		
-		for cmd in init_commands:
+			# Try to stop any motion, but don't block on errors
 			try:
-				self._hw_send(cmd, force=True)
-				time.sleep(0.05)  # Small delay between commands
-			except Exception as e:
-				print(f"[HW] Init command failed '{cmd}': {e}")
-		
-		self._hw_initialized = True
-		print(f"[HW] Arduino initialized: workspace {max_x:.0f}×{max_y:.0f}mm")
-	
+				self._hw_send("X", force=True)
+			except Exception:
+				pass
+
+			# Give the MCU a brief moment
+			import time
+			time.sleep(0.02)
+
+			# Close Gantry wrapper
+			try:
+				if self.hw and hasattr(self.hw, "close"):
+					self.hw.close()
+			except Exception:
+				pass
+
+			# Defensively close underlying pyserial if exposed
+			try:
+				if self.hw and hasattr(self.hw, "serial") and getattr(self.hw.serial, "is_open", False):
+					self.hw.serial.close()
+			except Exception:
+				pass
+
+		finally:
+			self.hw = None
+			self._hw_initialized = False
+			print("[HW] Disconnected from Arduino (port released)")
+
+	def _poll_arduino(self):
+		"""Fast, non-blocking poll: send 'Q' at 20 Hz and drain RX queue."""
+		now = time.time()
+
+		# 1) Send Q (rate-limited)
+		if self.send_to_arduino and self.hw and (now - self._last_q_ts) >= 0.05:
+			self._hw_send("Q", force=True)
+			self._last_q_ts = now
+			self._tx_since += 1  # Count TX for rate
+
+		# 2) Drain RX queue without blocking
+		try:
+			q = getattr(self.hw, "rx_q", None)
+			if q is not None:
+				import queue
+				while True:
+					line = q.get_nowait()   # raises queue.Empty when done
+					self._rx_since += 1
+
+					if isinstance(line, (bytes, bytearray)):
+						line = line.decode("utf-8", "ignore")
+					line = str(line).strip()
+
+					# Optional: parse a common status line to compute latency
+					if line.startswith("POS,") and self._last_q_ts:
+						self._last_q_latency_ms = int((time.time() - self._last_q_ts) * 1000)
+
+					# TODO: handle other replies here if you like
+
+		except Exception:
+			pass  # swallow queue.Empty and any benign decoder glitches
+
+		# 3) Update per-second I/O rates and UI label
+		if (now - self._io_rate_ts) >= 1.0:
+			dt = now - self._io_rate_ts
+			self._io_tx_rate = self._tx_since / dt
+			self._io_rx_rate = self._rx_since / dt
+			self._io_rate_ts = now
+			self._tx_since = 0
+			self._rx_since = 0
+
+			txt = f"HW I/O: TX {self._io_tx_rate:4.0f}/s  RX {self._io_rx_rate:4.0f}/s"
+			if self._last_q_latency_ms is not None:
+				txt += f"  RT={self._last_q_latency_ms}ms"
+
+			self.arduino_status.emit(txt)
+
 	def _hw_send(self, cmd: str, force: bool = False):
 		"""Send command to Arduino (mimics simulator's _hw_send)"""
 		if not self.hw:
@@ -351,19 +410,10 @@ class CameraWorker(QtCore.QThread):
 					self.hw.write(line.encode('utf-8'))
 			
 			self._last_hw_cmd = cmd
+			self._tx_since += 1
 			
 		except Exception as e:
 			print(f"[HW] Send failed: {e}")
-	
-	def _workspace_to_centered(self, x_mm, y_mm):
-		"""Convert workspace absolute coords (0 to MAX) to Arduino centered coords (-MAX/2 to +MAX/2)"""
-		if not self.plane:
-			return x_mm, y_mm
-		
-		center_x = self.plane.width_m * 1000.0 / 2.0
-		center_y = self.plane.length_m * 1000.0 / 2.0
-		
-		return (x_mm - center_x, y_mm - center_y)
 		
 	def update_sim_ui(self, xy, x, y):
 
@@ -931,7 +981,6 @@ class CameraWorker(QtCore.QThread):
 										intercept_uv = (p_hit - self.plane.p0) @ self.plane.R_w
 										x_mm = float(intercept_uv[0]*1000.0)
 										y_mm = float(intercept_uv[2]*1000.0)
-										# Coordinates now in absolute workspace frame (0 to MAX_X/Y)
 										
 										meta["intercept_t"] = float(t_hit)
 										meta["intercept_xyz"] = [float(p_hit[0]), float(p_hit[1]), float(p_hit[2])]
@@ -941,56 +990,33 @@ class CameraWorker(QtCore.QThread):
 											should_send = self._should_send_intercept(now)
 											
 											if should_send:
-												# Send to IPC (for simulation)
-												if self.itc_pub:
-													try:
-														x_out, y_out = _apply_axis_flips(self.flip_swap_xy, self.flip_invert_x, self.flip_invert_y, x_mm, y_mm)
-														
-														self.last_pub_ts = now
-														self.last_descent_send_time = now
-														if not self.first_descent_sent:
-															self.first_descent_sent = True
-															self.event.emit(f"First descent intercept: ({x_mm:.1f}, {y_mm:.1f})")
-														
-														self.itc_pub.publish(
-															x_mm=x_out,
-															y_mm=y_out,
-															t_hit_s=float(t_hit),
-															source="tracker"
-														)
-														self.last_pub_ts = now
-														self.last_descent_send_time = now
-														if not self.first_descent_sent:
-															self.first_descent_sent = True
-															self.event.emit(f"First descent intercept: ({x_mm:.1f}, {y_mm:.1f})")
-													except Exception as e:
-														self.event.emit(f"[IPC] publish failed: {e}")
-												
-												# Send to Arduino (if enabled) with proper format and rate limiting
+												x_out, y_out = _apply_axis_flips(self.flip_swap_xy, self.flip_invert_x, self.flip_invert_y, x_mm, y_mm)
+
+												# Send to Arduino (if enabled)
 												if self.send_to_arduino and self.hw and (now - self._last_hw_tx) >= self._hw_min_period:
 													try:
-														# Initialize Arduino on first send
-														if not self._hw_initialized:
-															self._initialize_arduino()
-														
-														# Apply axis flips to get final coordinates
-														x_out, y_out = _apply_axis_flips(self.flip_swap_xy, self.flip_invert_x, self.flip_invert_y, x_mm, y_mm)
-														
-														# Convert from workspace absolute (0 to MAX) to Arduino centered (-MAX/2 to +MAX/2)
-														x_centered, y_centered = self._workspace_to_centered(x_out, y_out)
-														
 														# Send using Smart target command (U) for time-aligned intercept
-														# Format: U,x,y,vx,vy (we send 0 velocity since Arduino will compute approach)
-														cmd = f"U,{x_centered:.1f},{y_centered:.1f},0.0,0.0"
+														cmd = f"U,{x_out:.1f},{y_out:.1f}"
 														self._hw_send(cmd)
 														self._last_hw_tx = now
 														
-														# Poll for Arduino responses
-														if hasattr(self.hw, 'poll_print'):
-															self.hw.poll_print(1)
+														self.hw.poll_print(1)
+														self.event.emit(f"Descent intercept: ({x_out:.1f}, {y_out:.1f})")
 														
 													except Exception as e:
 														self.event.emit(f"[HW] Arduino send failed: {e}")
+
+													# Send to simulation at same times we send to arduino
+													if self.itc_pub:
+														try:
+															self.itc_pub.publish(x_mm=x_out, y_mm=y_out, t_hit_s=float(t_hit), source="tracker")
+															self.last_pub_ts = now
+															self.last_descent_send_time = now
+															if not self.first_descent_sent:
+																self.first_descent_sent = True
+																self.event.emit(f"First descent intercept: ({x_mm:.1f}, {y_mm:.1f})")
+														except Exception as e:
+															self.event.emit(f"[IPC] publish failed: {e}")
 						else:
 							# No EKF yet, use simple prediction
 							pred_px = self.fallback_pixel_vel()
@@ -1076,6 +1102,7 @@ class CameraWorker(QtCore.QThread):
 							self.v_hist.clear()
 							self.phase_start_time.clear()
 							self.trajectory_points = []
+
 						# Trigger post-roll to save the capture
 						if self.enable_record and self.review and self.review.active:
 							self._postroll_until = time.time() + POSTBUFFER_SEC
@@ -1402,7 +1429,8 @@ class CameraWorker(QtCore.QThread):
 		np.putmask(mask, ((depth_mm > band_lo) & (depth_mm < band_hi)), 255)
 
 		# Light cleanup (keeps small objects; avoids merging big regions too early)
-		mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN, np.ones((3,3), np.uint8))
+		# TESTTT THIS
+		# mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN, np.ones((3,3), np.uint8))
 
 		# 2) Connected components (fast blob stats)
 		num, labels, stats, centroids = cv2.connectedComponentsWithStats(mask, connectivity=8)
@@ -2070,6 +2098,7 @@ class MainWindow(QtWidgets.QMainWindow):
 		self.worker = CameraWorker()
 		self.worker.frame.connect(self.on_frame)
 		self.worker.status.connect(self.on_status)
+		self.worker.arduino_status.connect(self.on_arduino_status)
 		self.worker.event.connect(self.on_event)
 		self.worker.camera_ok.connect(self.on_camera_ok)
 
@@ -2196,9 +2225,8 @@ class MainWindow(QtWidgets.QMainWindow):
 		# --- Send + Recording (one row) ---
 		row_io = QtWidgets.QHBoxLayout()
 		row_io.setSpacing(6)
-		self.send_chk = QtWidgets.QCheckBox("Send to Arduino"); self.send_chk.setChecked(SEND_TO_ARDUINO_DEFAULT)
 		self.rec_chk  = QtWidgets.QCheckBox("Enable Recording"); self.rec_chk.setChecked(False)
-		row_io.addWidget(self.send_chk); row_io.addWidget(self.rec_chk)
+		row_io.addWidget(self.rec_chk)
 
 		cam_box = CollapsibleCard("CAMERA + DETECTOR")
 		cam_box._button.setSizePolicy(QtWidgets.QSizePolicy.Expanding, QtWidgets.QSizePolicy.Fixed)
@@ -2303,6 +2331,77 @@ class MainWindow(QtWidgets.QMainWindow):
 		self.cb_colour_by.currentIndexChanged.connect(lambda _: _apply_overlay_toggles())
 		self.btn_rotate90.clicked.connect(self._on_rotate90_clicked)
 
+		# ---------- HARDWARE I/O ----------
+		if 1:
+			hw_card = CollapsibleCard("HARDWARE I/O", start_collapsed=True, parent=w)
+			hw_card._button.setSizePolicy(QtWidgets.QSizePolicy.Expanding, QtWidgets.QSizePolicy.Fixed)
+			hw_card._button.setStyleSheet(hw_card._button.styleSheet() + " text-align:center;")
+			c_hw = hw_card.content_layout()
+
+			def _on_enable_output():
+				try:
+					port = port_edit.text().strip()
+					baud = int(baud_spin.value())
+					# Ensure we’re connected if the user intends to control Arduino
+					if not self.worker.send_to_arduino:
+						self.worker.set_send_arduino(port_in=port, baud_in=baud)
+					# Give MCU a tick on first connect, then send Idle to go green
+					QtCore.QTimer.singleShot(100, lambda: self.worker._hw_send("I", force=True))
+				except Exception as e:
+					print("[UI] Enable Output failed:", e)
+
+			def do_disconnect():
+				self.worker._disconnect_arduino()
+
+			def do_idle():
+				self.worker._hw_send("I", force=True)
+
+			def apply_speed_pct(pct: int):
+				#TWEAK
+				vmax_hw = 1200
+				new_v = max(1.0, (pct / 100.0) * vmax_hw)
+				self.worker._hw_send(f"P,MAX_V,{new_v:.1f}", force=True)
+
+			row_port = QtWidgets.QHBoxLayout()
+			port_edit = QtWidgets.QLineEdit()
+			port_edit.setText(self.worker.hw_port)
+			port_edit.setMaximumWidth(50)
+			baud_spin = QtWidgets.QSpinBox(); baud_spin.setRange(1200, 1000000); baud_spin.setSingleStep(1200); baud_spin.setValue(self.worker.hw_baud)
+			btn_connect = QtWidgets.QPushButton("Connect")
+			btn_disconnect = QtWidgets.QPushButton("Disconnect")
+			btn_connect.clicked.connect(_on_enable_output)
+			btn_disconnect.clicked.connect(do_disconnect)
+
+			row_port.addWidget(QtWidgets.QLabel("Port:")); row_port.addWidget(port_edit, 1)
+			row_port.addWidget(QtWidgets.QLabel("Baud:")); row_port.addWidget(baud_spin)
+			c_hw.addLayout(row_port)
+			
+			row_ard = QtWidgets.QHBoxLayout()
+			row_ard.addWidget(QtWidgets.QLabel('Arduino Controls')); row_ard.addStretch(1)
+			self.hw_io_label = QtWidgets.QLabel("HW I/O: —")
+			row_ard.addWidget(self.hw_io_label)
+			c_hw.addLayout(row_ard)
+
+			row_idle = QtWidgets.QHBoxLayout()
+			btn_idle = QtWidgets.QPushButton("Idle (re-centre)")
+			btn_idle.clicked.connect(do_idle)
+			row_idle.addWidget(btn_connect); row_idle.addWidget(btn_disconnect); row_idle.addWidget(btn_idle)
+			c_hw.addLayout(row_idle)
+
+			row_speed = QtWidgets.QHBoxLayout()
+			row_speed.addWidget(QtWidgets.QLabel("Max speed"))
+			speed_slider = QtWidgets.QSlider(QtCore.Qt.Horizontal)
+			speed_slider.setRange(0, 100)
+			speed_slider.setValue(60)
+			speed_label = QtWidgets.QLabel("60%")
+			row_speed.addWidget(speed_slider)
+			row_speed.addWidget(speed_label)
+			c_hw.addLayout(row_speed)
+			speed_slider.valueChanged.connect(lambda v: (speed_label.setText(f"{v}%"), apply_speed_pct(int(v))))
+
+			root.addWidget(hw_card)
+
+
 		events_card = CollapsibleCard("EVENTS", parent=panel, start_collapsed=True)
 		ev_layout = events_card.content_layout()
 		events_card._button.setSizePolicy(QtWidgets.QSizePolicy.Expanding, QtWidgets.QSizePolicy.Fixed)
@@ -2367,7 +2466,6 @@ class MainWindow(QtWidgets.QMainWindow):
 		self.chk_depth.toggled.connect(self._apply_streams)
 		self.chk_rgb.toggled.connect(self._apply_streams)
 		self.chk_fast.toggled.connect(self._apply_streams)
-		self.send_chk.toggled.connect(self.worker.set_send_arduino)
 		self.rec_chk.toggled.connect(self._on_toggle_record)
 
 		self.FAST_CARD = QtGui.QPixmap(FAST_IM)
@@ -2471,8 +2569,8 @@ class MainWindow(QtWidgets.QMainWindow):
 			self.worker.flip_invert_x,
 			self.worker.flip_invert_y)
 		
-		print('sent')
-		self.worker.set_send_arduino(self.worker.send_to_arduino)
+		# print('sent')
+		# self.worker.set_send_arduino(self.worker.send_to_arduino)
 
 	def _on_plane_cfg_changed(self, path):
 		# Re-arm watcher (Windows sometimes drops it after a change)
@@ -2494,10 +2592,6 @@ class MainWindow(QtWidgets.QMainWindow):
 		self.worker.track = True
 		self.stack.setCurrentIndex(0)
 		self.findChild(QtWidgets.QDockWidget, "rightDock").show()
-		# restart worker
-		# self.worker = CameraWorker()
-		# self._wire_worker_signals()  # helper to reconnect signals
-		# self.worker.start()
 
 	def _enter_cali_setup(self):
 		self.worker.track = False
@@ -2578,20 +2672,6 @@ class MainWindow(QtWidgets.QMainWindow):
 		self.worker.search_box = box
 		self.stack.setCurrentIndex(0)
 		self.findChild(QtWidgets.QDockWidget, "rightDock").show()
-
-	def _wire_worker_signals(self):
-		self.worker.frame.connect(self.on_frame)
-		self.worker.status.connect(self.on_status)
-		self.worker.event.connect(self.on_event)
-		self.worker.camera_ok.connect(self.on_camera_ok)
-		# Re-apply current UI settings to the worker
-		self.worker.set_send_arduino(self.send_chk.isChecked())
-		# self._apply_crop()
-		self._apply_streams()
-		# Keep review capture toggle in sync if you use it
-		self.worker.enable_record = self.rec_chk.isChecked()
-		if getattr(self.worker, "review", None):
-			self.worker.review.enabled = self.rec_chk.isChecked()
 	
 	def _apply_streams(self):
 		want_fast  = self.chk_fast.isChecked()
@@ -2712,6 +2792,10 @@ class MainWindow(QtWidgets.QMainWindow):
 	def on_status(self, s):
 		self.cam_status.setText(s)
 
+	@QtCore.pyqtSlot(str)
+	def on_arduino_status(self, s):
+		self.hw_io_label.setText(s)
+
 	@QtCore.pyqtSlot(bool)
 	def on_camera_ok(self, ok):
 		if not ok:
@@ -2782,7 +2866,7 @@ class MainWindow(QtWidgets.QMainWindow):
 				"border: 1px solid #440000; "
 				"}"
 			)
-
+	
 
 def main():
 	app = QtWidgets.QApplication(sys.argv)
