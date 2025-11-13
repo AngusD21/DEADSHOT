@@ -12,17 +12,20 @@ import numpy as np
 import cv2
 from PyQt5 import QtCore, QtGui, QtWidgets
 import pyrealsense2 as rs
+import pyqtgraph as pg
 
+from Ball_Tracking.calibration_wizard import CalibrationWizard
 from Ball_Tracking.ekf import KalmanFilter3D, EKF3DDrag, BallisticLSQ, SimpleBallisticPolyfit
 from Ball_Tracking.review_wizard import ReviewWizard, ReviewCapture
 from Ball_Tracking.plane_wizard import PlaneSetupWizard, TablePlane
 from Ball_Tracking.graphics_objects import AspectImageView, BackgroundLogo, CollapsibleCard, RangeSlider, _apply_overlays, _apply_rotation, _as_np, _compute_cloud, _hstack_same_height, _map_px_for_display, _valid_frame, apply_dark_theme, make_card, bgr_np_to_qimage, _roi_colouring, qimage_to_bgr_np
-from Ball_Tracking.plane_math import _roi_mask_extended_h, _roi_mask_points_world, backproject_px_to_cam, depth_px_to_world, overlay_plane_and_roi_on_bgr_po, colourise_depth, plane_poly_px_from_overlay, roi_mask_points_world
-from Communications.ipc import ControlListener, InterceptPublisher, InterceptSender, UiStatusPublisher
+from Ball_Tracking.plane_math import _apply_axis_flips, _roi_mask_extended_h, _roi_mask_points_world, backproject_px_to_cam, depth_px_to_world, overlay_plane_and_roi_on_bgr, overlay_plane_and_roi_on_bgr_po, colourise_depth, plane_poly_px_from_overlay, project_points_px, roi_mask_points_world
+from Communications.ipc import ControlListener, InterceptPublisher, UiStatusPublisher
+from Communications.gantry_comm import Gantry
 
 # =========================== CONFIG ===========================
 SEND_TO_ARDUINO_DEFAULT = False
-SERIAL_PORT = "COM6"
+SERIAL_PORT = "COM3"
 SERIAL_BAUD = 115200
 
 # Catch plane (n·p + d = 0)
@@ -60,6 +63,7 @@ GATE_ALPHA  = None
 # IPC rate limit - OPTIMIZED FOR SPARSE UPDATES
 IPC_MIN_PERIOD_S = 0.05  # 20Hz max during descent (was 30Hz always)
 DESCENT_SEND_INTERVAL_S = 0.1  # Send every 100ms during descent for smooth tracking
+POSTBUFFER_SEC = 0.5
 
 REVIEW_OUT_DIR = "captures"
 B_LOGO_PATH  = "Assets/BULLSEYE.png"
@@ -79,10 +83,13 @@ WIZARD_W = "Assets/WIZARD_W.png"
 class CameraWorker(QtCore.QThread):
 	frame = QtCore.pyqtSignal(QtGui.QImage)     # live frame for display
 	status = QtCore.pyqtSignal(str)             # status line
+	arduino_status = QtCore.pyqtSignal(str) 
 	event = QtCore.pyqtSignal(str)              # log events
 	camera_ok = QtCore.pyqtSignal(bool)         # camera connection
 	fast_ok = QtCore.pyqtSignal(bool)         	# fast connection
 	rgb_for_wizard = QtCore.pyqtSignal(QtGui.QImage)
+	cali_detection = QtCore.pyqtSignal(tuple)
+	cali_visual = QtCore.pyqtSignal(QtGui.QImage)
 	fast_status = QtCore.pyqtSignal(bool, bool, bool)
 
 	def __init__(self, parent=None):
@@ -144,9 +151,23 @@ class CameraWorker(QtCore.QThread):
 		self.itc_pub = InterceptPublisher() if InterceptPublisher else None
 		self.last_pub_ts = 0.0
 
-		# Arduino sender (toggle from UI)
+		# Arduino direct communication (mimics simulator setup)
 		self.send_to_arduino = SEND_TO_ARDUINO_DEFAULT
-		self.serial_sender = InterceptSender(self.send_to_arduino, SERIAL_PORT, SERIAL_BAUD)
+		self.hw = None
+		self.hw_port = SERIAL_PORT
+		self.hw_baud = SERIAL_BAUD
+		self._last_hw_tx = 0.0
+		self._hw_min_period = 1.0 / 60.0  # 60Hz max send rate
+		self._last_hw_cmd = None
+		self._hw_initialized = False
+		
+		# Try to connect to Arduino if send_to_arduino is enabled
+		if self.send_to_arduino:
+			try:
+				self._connect_arduino()
+			except Exception as e:
+				print(f"[HW] Initial Arduino connection failed: {e}")
+		
 		self.status_pub = UiStatusPublisher()
 
 		# RealSense pipeline
@@ -158,7 +179,7 @@ class CameraWorker(QtCore.QThread):
 
 		# EKF & detection state
 		self.detector_mode = "Standard"
-		self.predictor_mode = "polyfit"  # Options: "kf_linear", "kf_nodrag", "ekf_quadratic", "lsq"
+		self.predictor_mode = "ekf_quadratic"  # Options: "kf_linear", "kf_nodrag", "ekf_quadratic", "lsq"
 		self.tracker = None
 		self.tracker_observations = deque(maxlen=32)
 		self.validated_detection = False
@@ -178,8 +199,28 @@ class CameraWorker(QtCore.QThread):
 		self.VALIDATION_MIN_HITS = 3      # require 3 consecutive hits to validate
 		self.PENDING_TIMEOUT_S = 1.0      # if not validated within 1.0 s, reset
 		self.LOSE_AFTER_MISSES = 30        # misses to drop TRACKING
-		self.PENDING_MISS_LIMIT = 2       # misses to drop PENDING
+		self.PENDING_MISS_LIMIT = 4       # misses to drop PENDING
 
+		# Adaptive search region parameters
+		self.search_radius_base = 30      # Initial tight search radius (px)
+		self.search_radius_current = 30   # Current search radius (grows on misses)
+		self.search_radius_max = 120      # Maximum search radius
+		self.search_radius_growth = 12    # Pixels to add per miss
+		self.depth_tol_base = 100         # Fixed depth tolerance (mm)
+		self.consecutive_misses = 0       # Track misses to grow search region
+		
+		# Flight phase timing constraints
+		self.phase_start_time = {}        # Track when each phase started
+		self.MAX_ASCENDING_TIME = 0.8     # Max time in ascending (seconds)
+		self.MAX_APEX_TIME = 0.5          # Max time at apex (seconds)
+		self.MAX_DESCENDING_TIME = 0.8    # Max time in descending (seconds)
+		self.MIN_POSITION_CHANGE = 0.02   # Min movement in 0.2s (meters)
+		self.last_position_check_time = 0.0
+		self.last_position_check_xyz = None
+		
+		# Out-of-frame tracking
+		self.ball_out_of_frame = False    # Flag when ball prediction is out of frame
+		self.out_of_frame_pred_xyz = None # Last known predicted XYZ when out of frame
 		#? Test
 		self.do_blob_expansion = False
 
@@ -188,7 +229,7 @@ class CameraWorker(QtCore.QThread):
 		self.review = None
 		
 		# --- Review pre/post buffers (±1s) ---
-		self._prebuf = deque(maxlen=int(50)) 
+		self._prebuf = deque(maxlen=int(30)) 
 		self._postroll_until = 0.0
 
 		self.SEARCH_CARD = cv2.imread(SEARCH_IM)
@@ -200,37 +241,202 @@ class CameraWorker(QtCore.QThread):
 		self.last_z_velocity = 0.0  # Track vertical velocity to detect apex
 		self.consecutive_descent_frames = 0  # Count frames to confirm descent
 
+		# ----- Drop Test Mode -----
+		self.calibration_mode = False
+		self._last_cali_visual_ts = 0.0
+		self._cali_visual_interval = 0.1 
+
+		self.flip_swap_xy  = True   # button 1
+		self.flip_invert_x = True   # button 2
+		self.flip_invert_y = True   # button 3
+
+		# --- I/O metrics & polling ---
+		self._poll_timer = QtCore.QTimer(self)
+		self._poll_timer.setInterval(50)  # 20 Hz
+		self._poll_timer.timeout.connect(self._poll_arduino)
+		self._poll_timer.start()
+
+		self._last_q_ts = 0.0
+		self._io_rate_ts = time.time()
+		self._tx_since = 0
+		self._rx_since = 0
+		self._io_tx_rate = 0.0
+		self._io_rx_rate = 0.0
+		self._last_q_latency_ms = None
+
+
 	# ---------- Public setters from UI ----------
 
-	def set_send_arduino(self, enabled: bool):
-		self.send_to_arduino = bool(enabled)
-		# reopen serial if needed
+	def set_send_arduino(self, port_in=None, baud_in=None):
+		"""Toggle Arduino direct communication"""
+		self.send_to_arduino = True
+		
+		if self.send_to_arduino:
+			# Connect to Arduino
+			try:
+				self._connect_arduino(port_in, baud_in)
+			except Exception as e:
+				print(f"[HW] Connection failed: {e}")
+				self.send_to_arduino = False
+		else:
+			# Disconnect from Arduino
+			self._disconnect_arduino()
+		
+		self.update_sim_ui(self.flip_swap_xy, self.flip_invert_x, self.flip_invert_y)
+	
+	def _connect_arduino(self, port_in=None, baud_in=None):
+		"""Connect to Arduino using Gantry communication class"""
 		try:
-			self.serial_sender.close()
+			if self.hw and hasattr(self.hw, "close"):
+				self.hw.close()
 		except Exception:
 			pass
-		self.serial_sender = InterceptSender(self.send_to_arduino, SERIAL_PORT, SERIAL_BAUD)
-
-		self.status_pub.publish(send_to_arduino=self.send_to_arduino,
-								mirror_mode=self.send_to_arduino,
-								plane_w_mm=self.plane.width_m, plane_l_mm=self.plane.length_m)
-
-	def _is_in_bounds(self, x_mm, y_mm):
-		"""Check if coordinates are within the plane bounds"""
-		if self.plane is None:
-			return False
 		
-		# Plane dimensions in mm (convert from meters)
-		width_mm = self.plane.width_m * 1000.0
-		length_mm = self.plane.length_m * 1000.0
-		
-		# Check bounds (assuming origin offset of 450mm based on code)
-		# Adjust these bounds based on your actual coordinate system
-		x_min, x_max = 0.0, width_mm
-		y_min, y_max = 0.0, length_mm
-		
-		return (x_min <= x_mm <= x_max) and (y_min <= y_mm <= y_max)
+		if port_in is not None and baud_in is not None:
+			self.hw = Gantry(port=port_in, baud=baud_in)
+		else:
+			self.hw = Gantry(port=self.hw_port, baud=self.hw_baud)
+		self._hw_initialized = False
+		print(f"[HW] Connected to Arduino: {self.hw_port} @ {self.hw_baud}")
+	
+	def _disconnect_arduino(self):
+		"""Hard-close the serial port and drop the wrapper so the SIM can connect."""
+		try:
+			# Try to stop any motion, but don't block on errors
+			try:
+				self._hw_send("X", force=True)
+			except Exception:
+				pass
 
+			# Give the MCU a brief moment
+			import time
+			time.sleep(0.02)
+
+			# Close Gantry wrapper
+			try:
+				if self.hw and hasattr(self.hw, "close"):
+					self.hw.close()
+			except Exception:
+				pass
+
+			# Defensively close underlying pyserial if exposed
+			try:
+				if self.hw and hasattr(self.hw, "serial") and getattr(self.hw.serial, "is_open", False):
+					self.hw.serial.close()
+			except Exception:
+				pass
+
+		finally:
+			self.hw = None
+			self._hw_initialized = False
+			print("[HW] Disconnected from Arduino (port released)")
+
+	def _poll_arduino(self):
+		"""Fast, non-blocking poll: send 'Q' at 20 Hz and drain RX queue."""
+		now = time.time()
+
+		# 1) Send Q (rate-limited)
+		if self.send_to_arduino and self.hw and (now - self._last_q_ts) >= 0.05:
+			self._hw_send("Q", force=True)
+			self._last_q_ts = now
+			self._tx_since += 1  # Count TX for rate
+
+		# 2) Drain RX queue without blocking
+		try:
+			q = getattr(self.hw, "rx_q", None)
+			if q is not None:
+				import queue
+				while True:
+					line = q.get_nowait()   # raises queue.Empty when done
+					self._rx_since += 1
+
+					if isinstance(line, (bytes, bytearray)):
+						line = line.decode("utf-8", "ignore")
+					line = str(line).strip()
+
+					# Optional: parse a common status line to compute latency
+					if line.startswith("POS,") and self._last_q_ts:
+						self._last_q_latency_ms = int((time.time() - self._last_q_ts) * 1000)
+
+					# TODO: handle other replies here if you like
+
+		except Exception:
+			pass  # swallow queue.Empty and any benign decoder glitches
+
+		# 3) Update per-second I/O rates and UI label
+		if (now - self._io_rate_ts) >= 1.0:
+			dt = now - self._io_rate_ts
+			self._io_tx_rate = self._tx_since / dt
+			self._io_rx_rate = self._rx_since / dt
+			self._io_rate_ts = now
+			self._tx_since = 0
+			self._rx_since = 0
+
+			txt = f"HW I/O: TX {self._io_tx_rate:4.0f}/s  RX {self._io_rx_rate:4.0f}/s"
+			if self._last_q_latency_ms is not None:
+				txt += f"  RT={self._last_q_latency_ms}ms"
+
+			self.arduino_status.emit(txt)
+
+	def _hw_send(self, cmd: str, force: bool = False):
+		"""Send command to Arduino (mimics simulator's _hw_send)"""
+		if not self.hw:
+			return
+		
+		# De-duplicate unless forced
+		if not force and cmd == self._last_hw_cmd:
+			return
+		
+		line = cmd if cmd.endswith("\n") else (cmd + "\n")
+		
+		try:
+			# Use the Gantry communication interface
+			if hasattr(self.hw, "_enqueue") and callable(self.hw._enqueue):
+				self.hw._enqueue(cmd, dedupe=not force)
+			elif hasattr(self.hw, "tx_q"):
+				import queue
+				try:
+					self.hw.tx_q.put_nowait(cmd)
+				except queue.Full:
+					# Drop oldest and retry
+					try:
+						self.hw.tx_q.get_nowait()
+						self.hw.tx_q.put_nowait(cmd)
+					except Exception:
+						pass
+			else:
+				# Fallback: direct write if available
+				if hasattr(self.hw, "write"):
+					self.hw.write(line.encode('utf-8'))
+			
+			self._last_hw_cmd = cmd
+			self._tx_since += 1
+			
+		except Exception as e:
+			print(f"[HW] Send failed: {e}")
+		
+	def update_sim_ui(self, xy, x, y):
+
+		self.flip_swap_xy  = xy
+		self.flip_invert_x = x
+		self.flip_invert_y = y
+
+		if self.plane is not None:
+			if not self.flip_swap_xy:
+				output_w=self.plane.length_m*1000
+				output_l=self.plane.width_m*1000
+			else:
+				output_l=self.plane.length_m*1000
+				output_w=self.plane.width_m*1000
+
+			self.status_pub.publish(
+				send_to_arduino=self.send_to_arduino,
+				mirror_mode=self.send_to_arduino,
+				plane_w_mm=output_w, 
+				plane_l_mm=output_l,
+				flip_swap_xy=self.flip_swap_xy,
+				flip_invert_x=self.flip_invert_x,
+				flip_invert_y=self.flip_invert_y)
 	
 	def _should_send_intercept(self, now):
 		"""
@@ -253,7 +459,14 @@ class CameraWorker(QtCore.QThread):
 		return time_since_last >= DESCENT_SEND_INTERVAL_S
 
 	def _check_for_intercept(self, now):
-
+		"""
+		Robust flight phase detection with:
+		- Phase timing limits (ascending ~0.7s, apex ~0.3s, descending ~0.7s)
+		- Minimum movement requirement
+		- Erratic path detection
+		Returns True if intercepted, 'TIMEOUT' for invalid trajectory, False otherwise.
+		Updates self.det_state automatically.
+		"""
 		# Need at least 5 positions for robust validation
 		if len(self.v_hist) < 5:
 			return False
@@ -270,30 +483,76 @@ class CameraWorker(QtCore.QThread):
 		# Robust phase detection using median of deltas
 		median_delta = np.median(deltas)
 		current_height = heights[-1]
+		current_xyz = list(self.v_hist)[-1]
 		
 		# Thresholds
 		ASCENDING_THRESH = 0.005   # 5mm upward movement
 		DESCENDING_THRESH = -0.005 # 5mm downward movement
 		INTERCEPT_HEIGHT = 0.05    # 50mm above plane
 		
-		# Determine flight phase
+		# Determine new phase based on motion
+		new_phase = None
 		if median_delta > ASCENDING_THRESH:
-			self.flight_phase = 'ASCENDING'
+			new_phase = 'ASCENDING'
 		elif median_delta < DESCENDING_THRESH:
 			if current_height < INTERCEPT_HEIGHT:
-				# Check if we're consistently descending AND very close to plane
 				if all(d < 0 for d in deltas[-2:]):  # Last 2 deltas negative
-					self.flight_phase = 'INTERCEPTED'
-					return True
+					new_phase = 'INTERCEPTED'
 				else:
-					self.flight_phase = 'DESCENDING'
+					new_phase = 'DESCENDING'
 			else:
-				self.flight_phase = 'DESCENDING'
+				new_phase = 'DESCENDING'
 		else:
-			# Near apex or hovering
-			self.flight_phase = 'APEX'
+			new_phase = 'CLIMAX'
+		
+		# Track phase transitions
+		old_phase = self.det_state
+		if new_phase != old_phase and new_phase in ['ASCENDING', 'CLIMAX', 'DESCENDING', 'INTERCEPTED']:
+			self.phase_start_time[new_phase] = now
+			self.det_state = new_phase
+			self.event.emit(f"Phase: {old_phase} -> {new_phase}")
+		
+		# Check phase timing constraints
+		if self.det_state == 'ASCENDING':
+			phase_duration = now - self.phase_start_time.get('ASCENDING', now)
+			if phase_duration > self.MAX_ASCENDING_TIME:
+				self.event.emit(f"Ascending timeout ({phase_duration:.2f}s)")
+				return 'TIMEOUT'
+		
+		elif self.det_state == 'CLIMAX':
+			phase_duration = now - self.phase_start_time.get('CLIMAX', now)
+			if phase_duration > self.MAX_APEX_TIME:
+				self.event.emit(f"Apex timeout ({phase_duration:.2f}s)")
+				return 'TIMEOUT'
+		
+		elif self.det_state == 'DESCENDING':
+			phase_duration = now - self.phase_start_time.get('DESCENDING', now)
+			if phase_duration > self.MAX_DESCENDING_TIME:
+				self.event.emit(f"Descending timeout ({phase_duration:.2f}s)")
+				return 'TIMEOUT'
+		
+		# Check minimum movement (every 0.2s)
+		if now - self.last_position_check_time > 0.2:
+			if self.last_position_check_xyz is not None:
+				movement = np.linalg.norm(current_xyz - self.last_position_check_xyz)
+				if movement < self.MIN_POSITION_CHANGE:
+					self.event.emit(f"Insufficient movement ({movement*1000:.1f}mm)")
+					return 'TIMEOUT'
+			self.last_position_check_time = now
+			self.last_position_check_xyz = current_xyz.copy()
+		
+		# Check for erratic transitions
+		if len(self.phase_start_time) > 3:
+			recent_times = sorted(self.phase_start_time.values(), reverse=True)[:3]
+			if recent_times[0] - recent_times[2] < 0.15:
+				self.event.emit("Erratic phase changes detected")
+				return 'TIMEOUT'
+		
+		if new_phase == 'INTERCEPTED':
+			return True
 		
 		return False
+
 
 
 	# ---------- Main loop ----------
@@ -392,19 +651,19 @@ class CameraWorker(QtCore.QThread):
 					# Fill holes (in depth space)
 					if self.hole_fill:
 						depth_frame = self.hole_fill.process(depth_frame)
+
 			except Exception as e:
-				# If filtering fails, continue with raw frame
-				pass
+				print('Filtering failed :(')
 
 			# Compose Frames
-			if 1:
+			if depth_frame is not None:
 				show_bgr = None
 				c_bgr = None
 				po = self.plane
 				ro = self.roi_dict
 				cloud = self._last_cloud
 
-				if self.view_mode == "Fast":
+				if self.view_mode == "Fast" or self.calibration_mode:
 					depth_u16 = np.asanyarray(depth_frame.get_data())
 
 				elif self.view_mode == "Depth":
@@ -490,11 +749,24 @@ class CameraWorker(QtCore.QThread):
 					"ekf_pred": None,
 					"ekf_state": None,
 					"trajectory_px": None,
+					"state": None,
 					"debug": {} if self.save_detection_debug else None
 				}
 				debug_dict = {} if self.save_detection_debug else None
 
-				if self.track:
+				if self.calibration_mode:
+					now = time.time()
+					self._global_detect(depth_u16=depth_u16)
+					if now - self._last_cali_visual_ts >= self._cali_visual_interval:
+						self._last_cali_visual_ts = now
+
+						d_colored = colourise_depth(depth_u16, self.depth_scale)
+
+						# Convert to QImage and emit
+						qimg = bgr_np_to_qimage(d_colored)
+						self.cali_visual.emit(qimg)
+				
+				elif self.track:
 					# ---- STATE: IDLE ----
 					if self.det_state == "IDLE":
 						# Reset flight tracking when idle
@@ -507,7 +779,6 @@ class CameraWorker(QtCore.QThread):
 						# try to seed
 						if self.save_detection_debug:
 							debug_dict = {
-								"state": "IDLE",
 								"depth_band": list(self.depth_band),
 								"search_params": {
 									"init_search_circle_px": INIT_SEARCH_CIRCLE_PX,
@@ -540,7 +811,6 @@ class CameraWorker(QtCore.QThread):
 							meta["meas_depth"] = depth_mm
 							meta["debug"] = debug_dict 
 							
-
 					# ---- STATE: PENDING (build confidence + initialize EKF) ----
 					elif self.det_state == "PENDING":
 						# pixel-velocity prediction from last 2 positions
@@ -548,15 +818,15 @@ class CameraWorker(QtCore.QThread):
 
 						# generous search/tolerance while pending
 						debug_dict = {
-							"state": "PENDING",
 							"prediction": pred,
 							"pos_history": list(self.pos_hist[-1]),
 							"ball_depth_mm": self.ball_depth_mm,
 							"calib_radius_px": self.calib_radius_px,
 							"stages":  []
 						} if self.save_detection_debug else None
-
-						for i in range(3):
+						
+						# Refine this
+						for i in range(1):
 							stage_debug = {} if debug_dict is not None else None
 
 							search_radius_px=40*(i+1) 
@@ -665,12 +935,25 @@ class CameraWorker(QtCore.QThread):
 									pred_px = self.fallback_pixel_vel()
 								
 								meta["pred_px"] = pred_px
+
+								# Check if prediction is out of frame or near top
+								pred_y_ratio = pred_px[1] / base_h
+								if pred_px[0] < 0 or pred_px[0] >= base_w or pred_px[1] < 0 or pred_px[1] >= base_h or pred_y_ratio < 0.01:
+									self.ball_out_of_frame = True
+									self.out_of_frame_pred_xyz = p_pred.copy()
+									# Don't increment miss streak - ball is expected to be out of frame
+									if self.det_state == "ASCENDING":
+										# Ball went out of top - prepare for descent
+										meta["out_of_frame"] = "top"
+									else:
+										meta["out_of_frame"] = "edge"
+								else:
+									self.ball_out_of_frame = False
 								meta["ekf_pred"] = p_pred
 								meta["tracker_state"] = self.tracker.x.tolist() if p_pred is not None else None
 								meta["pred_r"] = self.calib_radius_px
 								meta["pred_depth"] = pred_depth_mm
 								debug_dict = {
-									"state": self.det_state,
 									"pos_history": list(self.pos_hist[-1]),
 									"ball_depth": self.ball_depth_mm,
 
@@ -696,16 +979,8 @@ class CameraWorker(QtCore.QThread):
 										
 										# Calculate plane coordinates
 										intercept_uv = (p_hit - self.plane.p0) @ self.plane.R_w
-										x_mm = float(intercept_uv[0])*1000.0 + 450.0
-										y_mm = float(intercept_uv[1])*1000.0 + 450.0
-										
-										# Validate bounds
-										if not self._is_in_bounds(x_mm, y_mm):
-											# Log out of bounds prediction but don't send
-											if debug_dict:
-												debug_dict["out_of_bounds"] = {"x": x_mm, "y": y_mm}
-											x_mm = None
-											y_mm = None
+										x_mm = float(intercept_uv[0]*1000.0)
+										y_mm = float(intercept_uv[2]*1000.0)
 										
 										meta["intercept_t"] = float(t_hit)
 										meta["intercept_xyz"] = [float(p_hit[0]), float(p_hit[1]), float(p_hit[2])]
@@ -715,33 +990,40 @@ class CameraWorker(QtCore.QThread):
 											should_send = self._should_send_intercept(now)
 											
 											if should_send:
-												# Send to IPC (for simulation)
-												if self.itc_pub:
-													try:
-														self.itc_pub.publish(
-															x_mm=x_mm,
-															y_mm=y_mm,
-															t_hit_s=float(t_hit),
-															source="tracker"
-														)
-														self.last_pub_ts = now
-														self.last_descent_send_time = now
-														if not self.first_descent_sent:
-															self.first_descent_sent = True
-															self.event.emit(f"First descent intercept: ({x_mm:.1f}, {y_mm:.1f})")
-													except Exception as e:
-														self.event.emit(f"[IPC] publish failed: {e}")
-												
+												x_out, y_out = _apply_axis_flips(self.flip_swap_xy, self.flip_invert_x, self.flip_invert_y, x_mm, y_mm)
+
 												# Send to Arduino (if enabled)
-												if self.send_to_arduino:
-													self.serial_sender.send(p_hit[0], p_hit[1], t_hit)
+												if self.send_to_arduino and self.hw and (now - self._last_hw_tx) >= self._hw_min_period:
+													try:
+														# Send using Smart target command (U) for time-aligned intercept
+														cmd = f"U,{x_out:.1f},{y_out:.1f}"
+														self._hw_send(cmd)
+														self._last_hw_tx = now
+														
+														self.hw.poll_print(1)
+														self.event.emit(f"Descent intercept: ({x_out:.1f}, {y_out:.1f})")
+														
+													except Exception as e:
+														self.event.emit(f"[HW] Arduino send failed: {e}")
+
+													# Send to simulation at same times we send to arduino
+													if self.itc_pub:
+														try:
+															self.itc_pub.publish(x_mm=x_out, y_mm=y_out, t_hit_s=float(t_hit), source="tracker")
+															self.last_pub_ts = now
+															self.last_descent_send_time = now
+															if not self.first_descent_sent:
+																self.first_descent_sent = True
+																self.event.emit(f"First descent intercept: ({x_mm:.1f}, {y_mm:.1f})")
+														except Exception as e:
+															self.event.emit(f"[IPC] publish failed: {e}")
 						else:
 							# No EKF yet, use simple prediction
 							pred_px = self.fallback_pixel_vel()
 							meta["pred_px"] = (int(pred_px[0]), int(pred_px[1]))
 
 						# Focused Extraction from Depth Feed
-						cxy, depth_mm, exp_r, xyz_p = self._tracking_detector_scheduler(depth_u16, self.pos_hist[-1], pred_px, self.calib_radius_px, self.ball_depth_mm, self.v_hist[-1], pred_depth_mm, base_w, base_h, debug_dict=debug_dict)
+						cxy, depth_mm, exp_r, xyz_p = self._tracking_detector_adaptive(depth_u16, self.pos_hist[-1], self.v_hist[-1], pred_px, self.ball_depth_mm,  pred_depth_mm, base_w, base_h, debug_dict=debug_dict)
 						if debug_dict and meta.get("debug") is not None:
 							meta["debug"] = debug_dict
 						# print("exp_r: ", exp_r)
@@ -781,14 +1063,19 @@ class CameraWorker(QtCore.QThread):
 									dpx, dpy = _map_px_for_display(self.rot_k, px, py, base_w, base_h)
 									cv2.circle(show_bgr, (int(dpx), int(dpy)), 5, (255, 255, 255), 1, cv2.LINE_AA)
 						else:
-							self.miss_streak += 1
+							# Only increment miss streak if not expected to be out of frame
+							if not self.ball_out_of_frame:
+								self.miss_streak += 1
+							else:
+								# Ball is expected to be out of frame, don't penalize
+								pass
 							self.v_hist.append(p_pred)
 							# self.pos_hist.append((pred_px[0], pred_px[1]))
 							
 							if self.miss_streak >= self.LOSE_AFTER_MISSES:
 								# start post-roll then drop back to IDLE
 								if self.enable_record and self.review and self.review.active:
-									self._postroll_until = time.time() + 1
+									self._postroll_until = time.time() + POSTBUFFER_SEC
 								self.det_state = "IDLE"
 								self.validated_detection = False
 								self.tracker_initialized = False
@@ -801,11 +1088,52 @@ class CameraWorker(QtCore.QThread):
 								self.event.emit("Ball lost - EKF reset")
 
 						# After updates, check for intercept and update the flight stage state
-						self._check_for_intercept()
+						# Check for intercept and handle timeouts
+						intercept_result = self._check_for_intercept(now)
+						if intercept_result == "TIMEOUT":
+							# Invalid trajectory - reset to IDLE
+							self.det_state = "IDLE"
+							self.validated_detection = False
+							self.tracker_initialized = False
+							self.tracker = None
+							self.hit_streak = 0
+							self.miss_streak = 0
+							self.pos_hist.clear()
+							self.v_hist.clear()
+							self.phase_start_time.clear()
+							self.trajectory_points = []
+
+						# Trigger post-roll to save the capture
+						if self.enable_record and self.review and self.review.active:
+							self._postroll_until = time.time() + POSTBUFFER_SEC
+							self.event.emit("Trajectory validation failed - RESET")
+						elif intercept_result == True:
+							self.det_state = "INTERCEPTED"
 
 					# Intercepted, return to "IDLE" after 5 second cool down
 					elif self.det_state == "INTERCEPTED":
 						intercept_time = time.time()
+						
+						# Send final interception message with actual impact timestamp
+						if self.itc_pub and meta.get("intercept_xyz") is not None:
+							try:
+								p_hit = np.array(meta["intercept_xyz"])
+								intercept_uv = (p_hit - self.plane.p0) @ self.plane.R_w
+								x_mm = float(intercept_uv[0]*1000.0 + self.plane.width_m*1000.0/2.0)
+								y_mm = float(intercept_uv[2]*1000.0 + self.plane.length_m*1000.0/2.0)
+								
+								x_out, y_out = _apply_axis_flips(self.flip_swap_xy, self.flip_invert_x, self.flip_invert_y, x_mm, y_mm)
+								self.itc_pub.publish(
+									x_mm=x_out,
+									y_mm=y_out,
+									t_hit_s=float(meta.get("intercept_t", 0.0)),
+									source="FINAL_IMPACT",
+									impact_timestamp=intercept_time
+								)
+								self.event.emit(f"Final impact at ({x_mm:.1f}, {y_mm:.1f})")
+							except Exception as e:
+								self.event.emit(f"[IPC] final impact publish failed: {e}")
+					
 						self.det_state = "PAUSE"
 						self.validated_detection = False
 						self.tracker_initialized = False
@@ -815,12 +1143,15 @@ class CameraWorker(QtCore.QThread):
 						self.v_hist.clear()
 						self.tracker_observations.clear()
 						self.trajectory_points = []
+						# Trigger post-roll to save the successful intercept
+						if self.enable_record and self.review and self.review.active:
+							self._postroll_until = time.time() + POSTBUFFER_SEC
 
 					else:
 						if time.time() - intercept_time > 5:
 							self.det_state = "IDLE"
 
-					
+					meta["state"] = self.det_state
 					# Continue with prebuffer and review logic...
 					self._prebuf.append((depth_u16.copy(), meta.copy()))
 
@@ -838,12 +1169,13 @@ class CameraWorker(QtCore.QThread):
 								self._postroll_until = 0.0
 						else:
 							# normal ticking while recording (during pre/detect/track)
-							self.review.tick(depth_u16, meta)
+							if self.review and self.review.active:
+								self.review.tick(depth_u16, meta)
 				
 				pend = self.det_state == "PENDING"
 				self.fast_status.emit(True, pend, self.validated_detection)
 			
-			if (show_bgr is not None) and (self.view_mode != "Fast"):
+			if (show_bgr is not None) and (self.view_mode != "Fast") and not self.calibration_mode:
 				now_emit = time.time()
 				if (now_emit - self._last_emit_ts) >= (1.0 / self.display_hz):
 					self._last_emit_ts = now_emit
@@ -875,7 +1207,13 @@ class CameraWorker(QtCore.QThread):
 		except Exception:
 			pass
 		self._close_camera()
-		self.serial_sender.close()
+		
+		# Disconnect Arduino if connected
+		if self.hw:
+			try:
+				self._disconnect_arduino()
+			except Exception as e:
+				print(f"[HW] Disconnect error: {e}")
 
 	# ---------- RealSense init ----------
 	def _open_camera(self, want_depth: bool, want_rgb: bool):
@@ -1034,6 +1372,9 @@ class CameraWorker(QtCore.QThread):
 			# with self._cloud_lock:
 			# 	self._last_cloud = None
 
+	def set_calibration_mode(self, enabled: bool):
+		"""Enable/disable calibration mode for drop detection"""
+		self.calibration_mode = enabled
 	# ----------- General ---------------
 	def _deproject_pixels(self, xs, ys, z_m):
 		intr = self.intrinsics
@@ -1088,13 +1429,15 @@ class CameraWorker(QtCore.QThread):
 		np.putmask(mask, ((depth_mm > band_lo) & (depth_mm < band_hi)), 255)
 
 		# Light cleanup (keeps small objects; avoids merging big regions too early)
-		mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN, np.ones((3,3), np.uint8))
+		# TESTTT THIS
+		# mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN, np.ones((3,3), np.uint8))
 
 		# 2) Connected components (fast blob stats)
 		num, labels, stats, centroids = cv2.connectedComponentsWithStats(mask, connectivity=8)
 
 		best = None
 		best_xyz = None
+		P_cam = None
 		best_score = 1e9
 		min_circ = 0.2  # same circularity floor you used
 
@@ -1166,49 +1509,60 @@ class CameraWorker(QtCore.QThread):
 				best = ((int(round(cx)), int(round(cy))), int(round(r_fit)), depth_use)
 				best_xyz = P_cam
 				best_score = err
+		
+		if self.calibration_mode and P_cam is not None:
+			# Project to plane coordinates (center-origin mm)
+			xy_mm = self._project_xyz_to_plane_xy_mm(P_cam)
+			if xy_mm is not None:
+				# Emit lightweight detection data (NO IMAGES)
+				self.cali_detection.emit((time.time(), xy_mm[0], xy_mm[1], P_cam))
 
 		return best, best_xyz
 
-	def _tracking_detector_scheduler(self, depth_u16, last_px, pred_px, calib_r_px, depth_mm, prev_xyz, pred_depth_mm, base_w, base_h, debug_dict=None):
+	def _project_xyz_to_plane_xy_mm(self, P_cam):
+		"""Project camera XYZ to plane-local XY in millimeters (center-origin)"""
+		if self.plane is None or P_cam is None:
+			return None
+		uvw = (np.asarray(P_cam, float) - self.plane.p0) @ self.plane.R_w
+		return float(uvw[0]*1000.0), float(uvw[2]*1000.0)
 
-		stages = [
-			dict(search_radius_px= max(24, int(2*calib_r_px)), depth_tol_mm=100),
-			dict(search_radius_px= 60, depth_tol_mm=200),
-			dict(search_radius_px=100, depth_tol_mm=500),
-		]
-		# Ensure we stay on-frame
+	def _tracking_detector_adaptive(self, depth_u16, last_px, prev_xyz, pred_px, depth_mm, pred_depth_mm, base_w, base_h, debug_dict=None):
+		"""
+		Adaptive search region: starts tight, grows on consecutive misses.
+		Uses fixed depth band instead of dynamic banding.
+		"""
+		# Ensure prediction stays on-frame
 		pred_px = (int(np.clip(pred_px[0], 0, base_w-1)), int(np.clip(pred_px[1], 0, base_h-1)))
 
 		if debug_dict is not None:
-			debug_dict["stages"] = []
-	
-		for stage_idx, st in enumerate(stages):
-			stage_debug = {} if debug_dict is not None else None
-			
-			cxy, depth_mm, exp_r, xyz_p = self._tracking_detector(
-				depth_u16, last_px, pred_px, depth_mm, pred_depth_mm, prev_xyz, calib_r_px,
-				search_radius_px=st["search_radius_px"],
-				depth_tol_mm=st["depth_tol_mm"]
+			debug_dict["search_radius"] = self.search_radius_current
+			debug_dict["consecutive_misses"] = self.consecutive_misses
+		
+		# Use current adaptive search radius with fixed depth tolerance
+		cxy, depth_mm, exp_r, xyz_p = self._tracking_detector(
+			depth_u16, last_px, prev_xyz, pred_px, depth_mm, pred_depth_mm,
+			search_radius_px=self.search_radius_current,
+			depth_tol_mm=self.depth_tol_base
+		)
+		
+		if cxy is not None and depth_mm is not None:
+			# Detection found - reset search region to base
+			self.search_radius_current = self.search_radius_base
+			self.consecutive_misses = 0
+			return cxy, depth_mm, exp_r, xyz_p
+		else:
+			# Miss - expand search region
+			self.consecutive_misses += 1
+			self.search_radius_current = min(
+				self.search_radius_current + self.search_radius_growth,
+				self.search_radius_max
 			)
-			
 			if debug_dict is not None:
-				stage_debug["stage_number"] = stage_idx
-				stage_debug["params"] = st
-				debug_dict["stages"].append(stage_debug)
-			
-			if cxy is not None and depth_mm is not None:
-				if debug_dict is not None:
-					debug_dict["successful_stage"] = stage_idx
-				return cxy, depth_mm, exp_r, xyz_p
-		
-		if debug_dict is not None:
-			debug_dict["successful_stage"] = None
-		
-		return None, None, None, None
+				debug_dict["expanded_to"] = self.search_radius_current
+			return None, None, None, None
 
-	def _tracking_detector(self, depth_u16, last_px, pred_xy, ball_depth_mm,
-                       pred_depth_mm, prev_xyz, expected_r_px, search_radius_px=200,
-                       depth_tol_mm=15):
+
+	def _tracking_detector(self, depth_u16, last_px, prev_xyz, pred_xy, ball_depth_mm, pred_depth_mm, search_radius_px=200, depth_tol_mm=15):
 
 		# --- Depth -> mm
 		depth_mm = depth_u16.astype(np.float32) * float(self.depth_scale) * 1000.0
@@ -1229,10 +1583,15 @@ class CameraWorker(QtCore.QThread):
 
 		band = cv2.morphologyEx(band, cv2.MORPH_OPEN, np.ones((3,3), np.uint8))
 
-		# --- 2) Search disc (centre = pred, pad by motion vs last so we don’t miss)
+		# --- 2) Physics radius clamp + 2x diameter cap base
+		r_phys_hint = self._expected_ball_radius_px(center_mm)
+		r_phys_hint = float(np.clip(r_phys_hint, 3.0, 80.0))  # robust clamp
+		diam_hint  = 2.0 * r_phys_hint
+
+		# --- 3) Search disc (centre = pred, pad by motion vs last so we don’t miss)
 		dx, dy = float(pred_xy[0] - last_px[0]), float(pred_xy[1] - last_px[1])
 		d_pix = float(np.hypot(dx, dy))
-		sr = int(max(search_radius_px, d_pix + 2.0*float(expected_r_px), 40))
+		sr = int(max(search_radius_px, d_pix + 2.0*float(diam_hint), 40))
 
 		px = int(np.clip(pred_xy[0], 0, W-1))
 		py = int(np.clip(pred_xy[1], 0, H-1))
@@ -1241,11 +1600,6 @@ class CameraWorker(QtCore.QThread):
 		cv2.circle(disc, (px, py), sr, 255, -1)
 
 		mask = cv2.bitwise_and(band, disc)
-
-		# --- 3) Physics radius clamp + 2x diameter cap base
-		r_phys_hint = self._expected_ball_radius_px(center_mm) or float(expected_r_px)
-		r_phys_hint = float(np.clip(r_phys_hint, 3.0, 80.0))  # robust clamp
-		diam_hint  = 2.0 * r_phys_hint
 
 		# --- 4) Connected components over mask (same as global)
 		num, labels, stats, centroids = cv2.connectedComponentsWithStats(mask, connectivity=8)
@@ -1332,14 +1686,14 @@ class CameraWorker(QtCore.QThread):
 		if best_cnt is None or found_cxy is None:
 			return None, None, None, None
 		
-		if prev_xyz is not None and found_xyz is not None:
-			prev_xyz = np.asarray(prev_xyz, dtype=float).reshape(3)
-			curr_xyz = np.asarray(found_xyz, dtype=float).reshape(3)
-			if np.isfinite(prev_xyz).all() and np.isfinite(curr_xyz).all():
-				jump_m = float(np.linalg.norm(curr_xyz - prev_xyz))
-				if jump_m > 0.3:
-					print(f"[TRACKING] Reject: XYZ jump {jump_m:.3f} m > 0.3 m")
-					return None, None, None, None
+		# if prev_xyz is not None and found_xyz is not None:
+		# 	prev_xyz = np.asarray(prev_xyz, dtype=float).reshape(3)
+		# 	curr_xyz = np.asarray(found_xyz, dtype=float).reshape(3)
+		# 	if np.isfinite(prev_xyz).all() and np.isfinite(curr_xyz).all():
+		# 		jump_m = float(np.linalg.norm(curr_xyz - prev_xyz))
+		# 		if jump_m > 0.3:
+		# 			print(f"[TRACKING] Reject: XYZ jump {jump_m:.3f} m > 0.3 m")
+		# 			return None, None, None, None
 
 		# --- 5) Final depth = median inside accepted component (same as global option)
 		m = np.zeros_like(mask, np.uint8)
@@ -1716,6 +2070,14 @@ class CameraWorker(QtCore.QThread):
 			self.req_rgb   = bool(want_rgb)
 		self._reconfig_requested = True
 
+	# @QtCore.pyqtSlot(float, float)
+	def output_drop(self, x_out, y_out):
+		if self.itc_pub:
+			try:
+				self.itc_pub.publish(x_mm=x_out, y_mm=y_out, t_hit_s=0.0, source="drop_test")
+				self.event.emit(f"[DROP] Published drop @ ({x_out/1000:.1f} mm, {y_out/1000:.1f} mm)")
+			except Exception as e:
+				self.event.emit(f"[DROP] publish failed: {e}")
 
 # ========================== GUI main window =======================
 class MainWindow(QtWidgets.QMainWindow):
@@ -1736,6 +2098,7 @@ class MainWindow(QtWidgets.QMainWindow):
 		self.worker = CameraWorker()
 		self.worker.frame.connect(self.on_frame)
 		self.worker.status.connect(self.on_status)
+		self.worker.arduino_status.connect(self.on_arduino_status)
 		self.worker.event.connect(self.on_event)
 		self.worker.camera_ok.connect(self.on_camera_ok)
 
@@ -1763,6 +2126,11 @@ class MainWindow(QtWidgets.QMainWindow):
 		if os.path.isfile(self._plane_cfg_path):
 			self._plane_cfg_watcher.addPath(self._plane_cfg_path)
 		self._plane_cfg_watcher.fileChanged.connect(self._on_plane_cfg_changed)
+
+		# Page 3: Cali
+		self.cali_wiz = CalibrationWizard(worker=self.worker, parent=self)
+		self.stack.addWidget(self.cali_wiz)
+		self.worker.cali_visual.connect(self.cali_wiz.on_visual_frame)  
 
 		# --- Right dock = controls ---
 		dock = QtWidgets.QDockWidget("", self)
@@ -1857,9 +2225,8 @@ class MainWindow(QtWidgets.QMainWindow):
 		# --- Send + Recording (one row) ---
 		row_io = QtWidgets.QHBoxLayout()
 		row_io.setSpacing(6)
-		self.send_chk = QtWidgets.QCheckBox("Send to Arduino"); self.send_chk.setChecked(SEND_TO_ARDUINO_DEFAULT)
 		self.rec_chk  = QtWidgets.QCheckBox("Enable Recording"); self.rec_chk.setChecked(False)
-		row_io.addWidget(self.send_chk); row_io.addWidget(self.rec_chk)
+		row_io.addWidget(self.rec_chk)
 
 		cam_box = CollapsibleCard("CAMERA + DETECTOR")
 		cam_box._button.setSizePolicy(QtWidgets.QSizePolicy.Expanding, QtWidgets.QSizePolicy.Fixed)
@@ -1891,7 +2258,7 @@ class MainWindow(QtWidgets.QMainWindow):
 			self.on_event(f"Detector mode → {mode}")
 		
 		def _apply_predictor_mode(_=None):
-			mode = _PRED_MAP_UI2CODE.get(self.cb_predictor.currentText(), "kf_linear")
+			mode = _PRED_MAP_UI2CODE.get(self.cb_predictor.currentText(), "EKF (Quadratic Drag)")
 			if getattr(self, "worker", None):
 				self.worker.predictor_mode = mode
 			self.on_event(f"Predictor mode → {mode}")
@@ -1964,6 +2331,77 @@ class MainWindow(QtWidgets.QMainWindow):
 		self.cb_colour_by.currentIndexChanged.connect(lambda _: _apply_overlay_toggles())
 		self.btn_rotate90.clicked.connect(self._on_rotate90_clicked)
 
+		# ---------- HARDWARE I/O ----------
+		if 1:
+			hw_card = CollapsibleCard("HARDWARE I/O", start_collapsed=True, parent=w)
+			hw_card._button.setSizePolicy(QtWidgets.QSizePolicy.Expanding, QtWidgets.QSizePolicy.Fixed)
+			hw_card._button.setStyleSheet(hw_card._button.styleSheet() + " text-align:center;")
+			c_hw = hw_card.content_layout()
+
+			def _on_enable_output():
+				try:
+					port = port_edit.text().strip()
+					baud = int(baud_spin.value())
+					# Ensure we’re connected if the user intends to control Arduino
+					if not self.worker.send_to_arduino:
+						self.worker.set_send_arduino(port_in=port, baud_in=baud)
+					# Give MCU a tick on first connect, then send Idle to go green
+					QtCore.QTimer.singleShot(100, lambda: self.worker._hw_send("I", force=True))
+				except Exception as e:
+					print("[UI] Enable Output failed:", e)
+
+			def do_disconnect():
+				self.worker._disconnect_arduino()
+
+			def do_idle():
+				self.worker._hw_send("I", force=True)
+
+			def apply_speed_pct(pct: int):
+				#TWEAK
+				vmax_hw = 1200
+				new_v = max(1.0, (pct / 100.0) * vmax_hw)
+				self.worker._hw_send(f"P,MAX_V,{new_v:.1f}", force=True)
+
+			row_port = QtWidgets.QHBoxLayout()
+			port_edit = QtWidgets.QLineEdit()
+			port_edit.setText(self.worker.hw_port)
+			port_edit.setMaximumWidth(50)
+			baud_spin = QtWidgets.QSpinBox(); baud_spin.setRange(1200, 1000000); baud_spin.setSingleStep(1200); baud_spin.setValue(self.worker.hw_baud)
+			btn_connect = QtWidgets.QPushButton("Connect")
+			btn_disconnect = QtWidgets.QPushButton("Disconnect")
+			btn_connect.clicked.connect(_on_enable_output)
+			btn_disconnect.clicked.connect(do_disconnect)
+
+			row_port.addWidget(QtWidgets.QLabel("Port:")); row_port.addWidget(port_edit, 1)
+			row_port.addWidget(QtWidgets.QLabel("Baud:")); row_port.addWidget(baud_spin)
+			c_hw.addLayout(row_port)
+			
+			row_ard = QtWidgets.QHBoxLayout()
+			row_ard.addWidget(QtWidgets.QLabel('Arduino Controls')); row_ard.addStretch(1)
+			self.hw_io_label = QtWidgets.QLabel("HW I/O: —")
+			row_ard.addWidget(self.hw_io_label)
+			c_hw.addLayout(row_ard)
+
+			row_idle = QtWidgets.QHBoxLayout()
+			btn_idle = QtWidgets.QPushButton("Idle (re-centre)")
+			btn_idle.clicked.connect(do_idle)
+			row_idle.addWidget(btn_connect); row_idle.addWidget(btn_disconnect); row_idle.addWidget(btn_idle)
+			c_hw.addLayout(row_idle)
+
+			row_speed = QtWidgets.QHBoxLayout()
+			row_speed.addWidget(QtWidgets.QLabel("Max speed"))
+			speed_slider = QtWidgets.QSlider(QtCore.Qt.Horizontal)
+			speed_slider.setRange(0, 100)
+			speed_slider.setValue(60)
+			speed_label = QtWidgets.QLabel("60%")
+			row_speed.addWidget(speed_slider)
+			row_speed.addWidget(speed_label)
+			c_hw.addLayout(row_speed)
+			speed_slider.valueChanged.connect(lambda v: (speed_label.setText(f"{v}%"), apply_speed_pct(int(v))))
+
+			root.addWidget(hw_card)
+
+
 		events_card = CollapsibleCard("EVENTS", parent=panel, start_collapsed=True)
 		ev_layout = events_card.content_layout()
 		events_card._button.setSizePolicy(QtWidgets.QSizePolicy.Expanding, QtWidgets.QSizePolicy.Fixed)
@@ -2002,7 +2440,7 @@ class MainWindow(QtWidgets.QMainWindow):
 		self.btn_load_review = self._mk_wizard_btn(PLAY_W,        "REVIEW",       self._enter_review)
 		self.btn_plane       = self._mk_wizard_btn(PLANE_W,       "PLANE",        self._enter_plane_setup)
 		self.btn_gantry      = self._mk_wizard_btn(GANTRY_W,      "GANTRY",       self._open_gantry_wizard)
-		self.btn_manip       = self._mk_wizard_btn(ARM_W, "MANIPULATOR",  self._open_ARM_Wizard)
+		self.btn_manip       = self._mk_wizard_btn(WIZARD_W,      "CALI",  		  self._enter_cali_setup)
 
 		root.addWidget(self.btn_load_review)
 		root.addWidget(self.btn_plane)
@@ -2015,6 +2453,7 @@ class MainWindow(QtWidgets.QMainWindow):
 		self.btn_load_review.clicked.connect(self._enter_review)
 		self.btn_gantry.clicked.connect(self._open_gantry_wizard)
 		self.btn_manip.clicked.connect(self._open_ARM_Wizard)
+		self.cali_wiz.saved.connect(self._cali_saved)
 
 		panel.setFixedWidth(360) 
 
@@ -2027,7 +2466,6 @@ class MainWindow(QtWidgets.QMainWindow):
 		self.chk_depth.toggled.connect(self._apply_streams)
 		self.chk_rgb.toggled.connect(self._apply_streams)
 		self.chk_fast.toggled.connect(self._apply_streams)
-		self.send_chk.toggled.connect(self.worker.set_send_arduino)
 		self.rec_chk.toggled.connect(self._on_toggle_record)
 
 		self.FAST_CARD = QtGui.QPixmap(FAST_IM)
@@ -2121,9 +2559,18 @@ class MainWindow(QtWidgets.QMainWindow):
 			self.band_slider.setLowerValue(min_d)
 			self.band_slider.setUpperValue(max_d)
 			self._apply_band_range()
+
+		plane_modifiers = state.get("plane_modifiers", {})
+		if plane_modifiers:
+			self.worker.flip_swap_xy  = plane_modifiers.get("swap_xy", False)
+			self.worker.flip_invert_x = plane_modifiers.get("invert_x", False)
+			self.worker.flip_invert_y = plane_modifiers.get("invert_y", False)
+			print(self.worker.flip_swap_xy,
+			self.worker.flip_invert_x,
+			self.worker.flip_invert_y)
 		
-		print('sent')
-		self.worker.set_send_arduino(self.worker.send_to_arduino)
+		# print('sent')
+		# self.worker.set_send_arduino(self.worker.send_to_arduino)
 
 	def _on_plane_cfg_changed(self, path):
 		# Re-arm watcher (Windows sometimes drops it after a change)
@@ -2145,10 +2592,42 @@ class MainWindow(QtWidgets.QMainWindow):
 		self.worker.track = True
 		self.stack.setCurrentIndex(0)
 		self.findChild(QtWidgets.QDockWidget, "rightDock").show()
-		# restart worker
-		# self.worker = CameraWorker()
-		# self._wire_worker_signals()  # helper to reconnect signals
-		# self.worker.start()
+
+	def _enter_cali_setup(self):
+		self.worker.track = False
+		self.worker.calibration_mode = True
+		self.worker.set_enable_pointcloud(False)
+		self._prev_cloud_stride = self.worker._cloud_stride
+		self._prev_cloud_every  = self.worker._cloud_every
+		self.worker._cloud_stride = 2
+		self.worker._cloud_every  = 1
+
+		self.worker.req_depth = False; self.worker.req_rgb = False; self.worker.req_fast = True
+		self.chk_depth.setChecked(False); self.chk_rgb.setChecked(False); self.chk_fast.setChecked(True)
+		self.worker.request_reconfig(False, False, True)
+
+		self.cali_wiz._set_worker(self.worker)
+		self.cali_wiz._set_values()
+		self.findChild(QtWidgets.QDockWidget, "rightDock").hide()
+		self.stack.setCurrentWidget(self.cali_wiz)
+		self.on_event("Cali setup: entering")
+	
+	def _cali_saved(self, flips):
+		xy = flips['flip_swap_xy']; x = flips['flip_invert_x']; y = flips['flip_invert_y']
+		self.worker.flip_swap_xy  = xy
+		self.worker.flip_invert_x = x
+		self.worker.flip_invert_y = y
+		print(self.worker.flip_swap_xy,
+			self.worker.flip_invert_x,
+			self.worker.flip_invert_y)
+		self.worker.calibration_mode = False
+		self.worker.track = True
+		# restore cloud cadence
+		self.worker._cloud_stride = getattr(self, "_prev_cloud_stride", 4)
+		self.worker._cloud_every  = getattr(self, "_prev_cloud_every", 3)
+
+		self.stack.setCurrentIndex(0)
+		self.findChild(QtWidgets.QDockWidget, "rightDock").show()
 
 	def _enter_plane_setup(self):
 		self.worker.track = False
@@ -2193,20 +2672,6 @@ class MainWindow(QtWidgets.QMainWindow):
 		self.worker.search_box = box
 		self.stack.setCurrentIndex(0)
 		self.findChild(QtWidgets.QDockWidget, "rightDock").show()
-
-	def _wire_worker_signals(self):
-		self.worker.frame.connect(self.on_frame)
-		self.worker.status.connect(self.on_status)
-		self.worker.event.connect(self.on_event)
-		self.worker.camera_ok.connect(self.on_camera_ok)
-		# Re-apply current UI settings to the worker
-		self.worker.set_send_arduino(self.send_chk.isChecked())
-		# self._apply_crop()
-		self._apply_streams()
-		# Keep review capture toggle in sync if you use it
-		self.worker.enable_record = self.rec_chk.isChecked()
-		if getattr(self.worker, "review", None):
-			self.worker.review.enabled = self.rec_chk.isChecked()
 	
 	def _apply_streams(self):
 		want_fast  = self.chk_fast.isChecked()
@@ -2327,6 +2792,10 @@ class MainWindow(QtWidgets.QMainWindow):
 	def on_status(self, s):
 		self.cam_status.setText(s)
 
+	@QtCore.pyqtSlot(str)
+	def on_arduino_status(self, s):
+		self.hw_io_label.setText(s)
+
 	@QtCore.pyqtSlot(bool)
 	def on_camera_ok(self, ok):
 		if not ok:
@@ -2398,19 +2867,6 @@ class MainWindow(QtWidgets.QMainWindow):
 				"}"
 			)
 	
-def _cov3x3(R_in):
-    R = np.asarray(R_in, float)
-    if R.ndim == 1 and R.shape[0] == 3:
-        return np.diag(R)
-    if R.ndim == 2 and R.shape == (3, 3):
-        return R
-    raise ValueError(f"R must be length-3 or 3x3; got shape {R.shape}")
-
-# def predict_radius(calib_r_px, calib_depth_mm, current_depth_mm):
-# 	if current_depth_mm <= 0 or calib_depth_mm is None or calib_r_px is None:
-# 		return int(calib_r_px or INIT_SEARCH_CIRCLE_PX)
-# 	return int(calib_r_px * (calib_depth_mm / current_depth_mm))
-
 
 def main():
 	app = QtWidgets.QApplication(sys.argv)

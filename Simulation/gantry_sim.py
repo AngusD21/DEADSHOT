@@ -70,7 +70,6 @@ DECEL_A_SLOW = 250.0
 
 IDLE_TIMEOUT_S = 1.0
 
-
 DASH_SCALE = 0.15
 DASH_STYLE = (0, (6, 6))
 
@@ -78,6 +77,11 @@ SNAP_POS = 0.05
 SNAP_VEL = 0.20
 
 MOTOR_RPM_MAX = 600.0
+
+# Interception feedback parameters
+CUP_RADIUS_MM = 38.0  # Radius of the cup (38mm = 76mm diameter)
+BALL_RADIUS_MM = 20.0  # Radius of ping pong ball (40mm diameter)
+CATCH_THRESHOLD = 0.75  # 75% of ball must be inside cup
 
 # ===============================
 # Utility
@@ -107,8 +111,9 @@ MODE_SMART   = "U"
 MODE_CIRCLE  = "C"
 MODE_SQUARE  = "S"
 MODE_MOUSE   = "M"
+MODE_JOYSTICK   = "J"
 MODE_STOP    = "X"
-MODE_REHOME  = "R"
+MODE_HOME  = "H"
 
 # ===============================
 # Simulator Core
@@ -127,7 +132,7 @@ class State:
 
 class GantrySim:
 	def __init__(self):
-		self.X_MAX, self.Y_MAX = load_scene_config()
+		self.X_MAX, self.Y_MAX, self.MARGIN = load_scene_config()
 		self.state = State(x=self.X_MAX/2.0, y=self.Y_MAX/2.0, mode=MODE_IDLE)
 		self.target = [self.state.x, self.state.y]
 		self.lock = threading.Lock()
@@ -147,6 +152,7 @@ class GantrySim:
 		self.CIRCLE_W = 2.0 * math.pi / 10.0 
 
 		self.mouse_inside = False
+		self.mouse_down = False
 		self.mouse_xy = (self.state.x, self.state.y)
 
 		self.smart_active = False
@@ -187,13 +193,25 @@ class GantrySim:
 		self.ctrl_pub = ControlPublisher()
 		self.itc_sub  = InterceptSubscriber()
 		self.authority = "SIM"   # default master
+		self._last_authority = self.authority
 		self.last_ctrl_pub = 0.0
 
 		self.send_arduino = False
+		self.centered_hw = True
 		self.prev_targets = deque(maxlen=200)
 		
 		# Store received intercepts for visualization (onion-skin effect)
 		self.received_intercepts = deque(maxlen=100)  # Store up to 100 recent intercepts
+
+		# Interception feedback state
+		self.intercept_feedback = None  # Dict with feedback info
+		self.feedback_display_until = 0.0  # Timestamp to clear feedback
+		self.first_in_zone_time = None  # When carriage first entered catch zone
+		self.first_message_time = None  # When first intercept message received
+
+		self.swap_xy = False
+		self.flip_x  = False
+		self.flip_y  = False
 
 		self.belt_ofs = {
 			'top_l':0.0, 'top_r':0.0, 'bot':0.0,
@@ -240,14 +258,14 @@ class GantrySim:
 		reply = "ACK"
 
 		try:
-			if self.authority == "LIVE" and cmd in (MODE_TARGET, MODE_SMART, MODE_CIRCLE, MODE_SQUARE, MODE_MOUSE, MODE_REHOME):
+			if self.authority == "LIVE" and cmd in (MODE_TARGET, MODE_SMART, MODE_CIRCLE, MODE_SQUARE, MODE_MOUSE, MODE_HOME, MODE_JOYSTICK):
 				reply = "ERR,read_only_in_live"
 				if sock:
 					try: sock.sendall((reply + "\n").encode("utf-8"))
 					except Exception: pass
 				return
 			
-			if cmd in (MODE_IDLE, MODE_TARGET, MODE_SMART, MODE_CIRCLE, MODE_SQUARE, MODE_MOUSE):
+			if cmd in (MODE_IDLE, MODE_TARGET, MODE_SMART, MODE_CIRCLE, MODE_SQUARE, MODE_MOUSE, MODE_JOYSTICK):
 				if cmd == MODE_SMART:
 					x = float(parts[1]); y = float(parts[2])
 					vx = float(parts[3]); vy = float(parts[4])
@@ -286,6 +304,8 @@ class GantrySim:
 							self.state.mode = MODE_SQUARE
 						elif cmd == MODE_MOUSE:
 							self.state.mode = MODE_MOUSE
+						elif cmd == MODE_JOYSTICK:
+							self.state.mode = MODE_JOYSTICK
 				self.last_cmd_time = now
 
 			elif cmd == MODE_STOP or cmd == "X":
@@ -297,9 +317,9 @@ class GantrySim:
 					self.state.vy = 0.0
 				self.last_cmd_time = now
 
-			elif cmd == MODE_REHOME:
+			elif cmd == MODE_HOME:
 				with self.lock:
-					self.state.mode = MODE_REHOME
+					self.state.mode = MODE_HOME
 				self.last_cmd_time = now
 
 			elif cmd == "P":
@@ -335,6 +355,20 @@ class GantrySim:
 		with self.lock:
 			return f"POS,{self.state.x:.3f},{self.state.y:.3f},{self.state.mode}"
 
+	def _apply_flips_for_draw(self, x, y):
+		# Only used if you decide to flip in-sim; safe no-op if you trust Deadshot outputs.
+		if self.swap_xy:
+			x, y = y, x
+		if self.flip_x:
+			x = self.X_MAX - x
+		if self.flip_y:
+			y = self.Y_MAX - y
+		return x, y
+
+	def _hw_xy(self, x, y):
+		if self.centered_hw:
+			return (x - self.X_MAX/2.0, y - self.Y_MAX/2.0)
+		return (x, y)
 	# ---------------------------------
 	# Physics / Motion
 	# ---------------------------------
@@ -440,7 +474,7 @@ class GantrySim:
 		vmax = min(MAX_V_NORMAL, axis_v_cap)
 		amax = MAX_A_FAST if mode == MODE_SMART else MAX_A_NORMAL
 
-		if mode in (MODE_CIRCLE, MODE_SQUARE, MODE_REHOME, MODE_STOP, MODE_IDLE):
+		if mode in (MODE_CIRCLE, MODE_SQUARE, MODE_HOME, MODE_STOP, MODE_IDLE):
 			return [], [], 0.0
 
 		xs = [x]; ys = [y]; t = 0.0
@@ -512,15 +546,24 @@ class GantrySim:
 	def disconnect_hw(self):
 		with self.lock:
 			try:
-				if self.hw and hasattr(self.hw, "close"):
-					self.hw.close()
-			except Exception:
-				pass
-			self.hw = None
-			self.hw_status = "Disconnected"
-			self._last_hw_cmd = None
-			self._last_mode_sent = None
+				if self.hw:
+					try:
+						if hasattr(self.hw, "close"):
+							self.hw.close()
+					except Exception:
+						pass
+					try:
+						if hasattr(self.hw, "serial") and getattr(self.hw.serial, "is_open", False):
+							self.hw.serial.close()
+					except Exception:
+						pass
+			finally:
+				self.hw = None
+				self.hw_status = "Disconnected"
+				self._last_hw_cmd = None
+				self._last_mode_sent = None
 		print("[HW] Disconnected")
+
 
 	def clear_received_intercepts(self):
 		"""Clear all received intercept predictions from visualization"""
@@ -528,44 +571,110 @@ class GantrySim:
 			self.received_intercepts.clear()
 		print("[SIM] Cleared all received intercept predictions")
 
-	def _hw_send(self, s: str, force=False):
+	def check_interception_success(self, impact_x, impact_y, impact_time):
+		"""
+		Check if the interception was successful based on cup and ball geometry.
+		Returns dict with success status and feedback information.
+		"""
+		with self.lock:
+			# Get carriage position at impact time
+			carriage_x = self.state.x
+			carriage_y = self.state.y
+			
+			# Calculate distance from impact point to carriage center
+			dist_to_center = math.hypot(impact_x - carriage_x, impact_y - carriage_y)
+			
+			# For a catch to be successful, at least 75% of the ball must be inside the cup
+			# This means the center of the ball must be within (cup_radius - 0.25*ball_diameter)
+			catch_radius = CUP_RADIUS_MM - (0.25 * 2 * BALL_RADIUS_MM)  # Cup radius minus 25% of ball diameter
+			
+			success = dist_to_center <= catch_radius
+			
+			# Calculate overlap percentage for feedback
+			if dist_to_center < CUP_RADIUS_MM + BALL_RADIUS_MM:
+				# Ball and cup overlap
+				overlap_distance = CUP_RADIUS_MM + BALL_RADIUS_MM - dist_to_center
+				max_overlap = 2 * BALL_RADIUS_MM
+				overlap_pct = min(100.0, (overlap_distance / max_overlap) * 100.0)
+			else:
+				overlap_pct = 0.0
+			
+			# Determine catch type
+			if success:
+				catch_type = "PERFECT" if dist_to_center < catch_radius * 0.5 else "GOOD"
+			elif dist_to_center < CUP_RADIUS_MM:
+				catch_type = "RIM_HIT"
+			else:
+				catch_type = "MISS"
+			
+			# Calculate time carriage was in catch zone
+			time_in_zone = 0.0
+			if self.first_in_zone_time is not None:
+				time_in_zone = impact_time - self.first_in_zone_time
+			
+			# Calculate response metrics
+			response_time = 0.0
+			travel_distance = 0.0
+			if self.first_message_time is not None:
+				response_time = impact_time - self.first_message_time
+				# Estimate travel distance (simplified - could integrate velocity history)
+				if hasattr(self, 'smart_p0'):
+					start_x, start_y = self.smart_p0
+					travel_distance = math.hypot(carriage_x - start_x, carriage_y - start_y)
+			
+			return {
+				'success': success,
+				'catch_type': catch_type,
+				'distance': dist_to_center,
+				'catch_radius': catch_radius,
+				'overlap_pct': overlap_pct,
+				'impact_pos': (impact_x, impact_y),
+				'carriage_pos': (carriage_x, carriage_y),
+				'time_in_zone': time_in_zone,
+				'response_time': response_time,
+				'travel_distance': travel_distance
+			}
+
+	def _hw_send(self, s: str, force: bool = False):
+
 		if not self.hw:
 			return
-		if not s.endswith("\n"):
-			s += "\n"
-		if not force and s == self._last_hw_cmd:
+
+		# de-dupe unless forced (callers still rate-limit with _hw_min_period)
+		if not force and s == getattr(self, "_last_hw_cmd", None):
 			return
+
+		line = s if s.endswith("\n") else (s + "\n")
+		sent = False
+
 		try:
-			sent = False
-			# 1) Your wrapper might have one of these
-			if hasattr(self.hw, "send_line"):
-				self.hw.send_line(s)                    # preferred if it exists
-				sent = True
-			elif hasattr(self.hw, "write_line"):
-				self.hw.write_line(s)
-				sent = True
-			elif hasattr(self.hw, "send"):
-				self.hw.send(s)                         # may expect newline included
-				sent = True
-			elif hasattr(self.hw, "write"):
-				self.hw.write(s.encode("ascii", "replace"))
-				sent = True
-			# 2) Or it may expose the underlying pyserial as .ser or .serial
-			elif hasattr(self.hw, "ser") and hasattr(self.hw.ser, "write"):
-				self.hw.ser.write(s.encode("ascii", "replace"))
-				if hasattr(self.hw.ser, "flush"):
-					try: self.hw.ser.flush()
-					except Exception: pass
-				sent = True
-			elif hasattr(self.hw, "serial") and hasattr(self.hw.serial, "write"):
-				self.hw.serial.write(s.encode("ascii", "replace"))
-				if hasattr(self.hw.serial, "flush"):
-					try: self.hw.serial.flush()
-					except Exception: pass
+			# 1) Preferred: non-blocking enqueue API on the comms object
+			if hasattr(self.hw, "_enqueue") and callable(self.hw._enqueue):
+				# Gantry._enqueue(s, dedupe=True/False) handles newline itself
+				self.hw._enqueue(s, dedupe=not force)
 				sent = True
 
+			# 2) Or: push onto a known TX queue attribute
+			elif hasattr(self.hw, "tx_q") and isinstance(self.hw.tx_q, queue.Queue):
+				try:
+					self.hw.tx_q.put_nowait(s)  # enqueue without blocking
+				except queue.Full:
+					# drop the oldest to keep the control path live
+					try:
+						_ = self.hw.tx_q.get_nowait()
+					except Exception:
+						pass
+					try:
+						self.hw.tx_q.put_nowait(s)
+					except Exception:
+						pass
+				sent = True
+
+			# If nothing matched, raise a helpful error
 			if not sent:
-				raise AttributeError("No known send method on Gantry (tried send_line, write_line, send, write, ser.write, serial.write)")
+				raise AttributeError(
+					"No known send method (tried _enqueue, tx_q)"
+				)
 
 			# record + blink
 			self._last_hw_cmd = s
@@ -574,7 +683,7 @@ class GantrySim:
 
 		except Exception as e:
 			self.hw_status = f"TX error: {e}"
-			self.tx_blink_until = time.time() + 0.20   # still blink on attempt
+			self.tx_blink_until = time.time() + 0.20  # still blink on attempt
 			print("[HW] send failed:", e)
 
 	def update(self, dt):
@@ -583,16 +692,40 @@ class GantrySim:
 			if rcv_st:
 				# Keep plane size in sync (runtime)
 				plane_w = rcv_st.get("plane_w_mm", None)
-				if plane_w: self.X_MAX = plane_w
+				# if plane_w: self.X_MAX = plane_w
 				plane_l = rcv_st.get("plane_l_mm", None)
-				if plane_l: self.Y_MAX = plane_l
+				# if plane_l: self.Y_MAX = plane_l
+
+				new_swap = bool(rcv_st.get("flip_swap_xy", self.swap_xy))
+				new_fx   = bool(rcv_st.get("flip_invert_x", self.flip_x))
+				new_fy   = bool(rcv_st.get("flip_invert_y", self.flip_y))
+
+				if new_swap != self.swap_xy:
+					if not (plane_w and plane_l):
+						self.X_MAX, self.Y_MAX = self.Y_MAX, self.X_MAX
+						
+					self.received_intercepts.clear()
+					self.swap_xy = new_swap
+
+				if new_fx != self.flip_x or new_fy != self.flip_y:
+					self.flip_x, self.flip_y = new_fx, new_fy
 
 				# Auto-mirror: if Deadshot is sending to Arduino, sim becomes mirror
-				if bool(rcv_st.get("send_to_arduino", False)):
+				if bool(rcv_st.get("send_to_arduino", False) or rcv_st.get("mirror_mode", False)):
 					self.authority = "LIVE"
 					self.send_arduino = False
 				else:
 					self.authority = "SIM"
+
+				# If authority changed, handle transitions (e.g., free the serial port when going LIVE)
+				if getattr(self, "_last_authority", None) != self.authority:
+					try:
+						if self.authority == "LIVE":
+							print("[SIM] Switching to LIVE (mirror) — disconnecting hardware so Deadshot can take over")
+							self.disconnect_hw()
+					except Exception as e:
+						print("[SIM] Transition hook failed:", e)
+					self._last_authority = self.authority
 
 			st = self.state
 
@@ -631,11 +764,9 @@ class GantrySim:
 					self.target[1] = self.smart_sched_y[-1] if self.smart_sched_y else st.y
 
 
-
-			if st.mode == MODE_IDLE:
-				if (time.time() - self.last_cmd_time) > IDLE_TIMEOUT_S:
-					self.target[0] = self.X_MAX/2.0
-					self.target[1] = self.Y_MAX/2.0
+			if st.mode == MODE_IDLE or st.mode == MODE_JOYSTICK:				
+				self.target[0] = self.X_MAX/2.0
+				self.target[1] = self.Y_MAX/2.0
 
 			if st.mode == MODE_CIRCLE:
 				cx, cy = self.circle_center
@@ -659,7 +790,7 @@ class GantrySim:
 					self.target[0] = clamp(mx, 0.0, self.X_MAX)
 					self.target[1] = clamp(my, 0.0, self.Y_MAX)
 
-			if st.mode == MODE_REHOME:
+			if st.mode == MODE_HOME:
 				self.target[0] = 0.0
 				self.target[1] = 0.0
 				if close_enough(st.x, 0.0, 0.01) and close_enough(st.y, 0.0, 0.01) and abs(st.vx) < 0.5 and abs(st.vy) < 0.5:
@@ -752,18 +883,52 @@ class GantrySim:
 		if self.authority == "LIVE":
 			itc = self.itc_sub.try_get()
 			if itc:
-				# Store intercept for visualization
-				self.received_intercepts.append({
-					'x': itc.x_mm,
-					'y': itc.y_mm,
-					't_hit': itc.t_hit_s,
-					'ts': itc.ts,
-					'source': itc.source
-				})
-				
-				# Recompute plan using the shared planner and time-align to intercept
-				# (arrive at intercept after itc.t_hit_s seconds from now)
-				self.plan_smart(itc.x_mm, itc.y_mm, 0.0, 0.0, t_hit_s=itc.t_hit_s)
+				# Check if this is a final impact message
+				if itc.source == "FINAL_IMPACT":
+					# Process final impact for success/failure feedback
+					impact_time = getattr(itc, 'impact_timestamp', now)
+					feedback = self.check_interception_success(itc.x_mm, itc.y_mm, impact_time)
+					self.intercept_feedback = feedback
+					self.feedback_display_until = now + 10.0  # Display for 10 seconds
+					
+					# Print detailed feedback
+					if feedback['success']:
+						print(f"[INTERCEPT SUCCESS] {feedback['catch_type']} catch!")
+						print(f"  Distance from center: {feedback['distance']:.1f}mm")
+						print(f"  Ball overlap: {feedback['overlap_pct']:.1f}%")
+						print(f"  Time in catch zone: {feedback['time_in_zone']:.3f}s")
+					else:
+						print(f"[INTERCEPT FAILED] {feedback['catch_type']}")
+						print(f"  Distance from center: {feedback['distance']:.1f}mm (needed < {feedback['catch_radius']:.1f}mm)")
+						print(f"  Response time: {feedback['response_time']:.3f}s")
+						print(f"  Travel distance: {feedback['travel_distance']:.1f}mm")
+					
+					# Clear the prediction intercepts after final impact
+					self.received_intercepts.clear()
+					
+				else:
+					# Regular prediction intercept
+					self.received_intercepts.append({
+						'x': itc.x_mm,
+						'y': itc.y_mm,
+						't_hit': itc.t_hit_s,
+						'ts': itc.ts,
+						'source': itc.source
+					})
+					
+					# Track first message time for response metrics
+					if self.first_message_time is None:
+						self.first_message_time = now
+					
+					# Recompute plan using the shared planner and time-align to intercept
+					# (arrive at intercept after itc.t_hit_s seconds from now)
+					self.plan_smart(itc.x_mm, itc.y_mm, 0.0, 0.0, t_hit_s=itc.t_hit_s)
+					
+					# Check if carriage is in catch zone
+					dist = math.hypot(itc.x_mm - self.state.x, itc.y_mm - self.state.y)
+					catch_radius = CUP_RADIUS_MM - (0.25 * 2 * BALL_RADIUS_MM)
+					if dist <= catch_radius and self.first_in_zone_time is None:
+						self.first_in_zone_time = now
 
 		if self.live_hist_enabled:
 			if now - self.hist_last >= 0.01:
@@ -788,6 +953,22 @@ class GantrySim:
 
 		if (self.authority == "SIM" and self.send_arduino and self.hw and (now - self._last_hw_tx) >= self._hw_min_period):
 
+			if self.hw:
+				self.hw.poll_print(1)
+
+			if self._last_mode_sent is None:
+				for line in [
+					f"P,MAX_V,{MAX_V_NORMAL:.1f}",
+					f"P,MAX_A,{MAX_A_NORMAL:.1f}",
+					f"P,MAX_X,{self.X_MAX:.1f}",
+					f"P,MAX_Y,{self.Y_MAX:.1f}",
+					"P,ASSUME_C,1",
+					f"P,SOFT_M,{self.MARGIN:.1f}",
+					"P,ASSUME_C,1",
+				]:
+					self._hw_send(line, force=True)
+					time.sleep(0.1)
+
 			m = self.state.mode
 			tx, ty = self.target
 
@@ -796,10 +977,10 @@ class GantrySim:
 					self._hw_send("X", force=True)
 					self._last_mode_sent = MODE_STOP
 
-			elif m == MODE_REHOME:
-				if self._last_mode_sent != MODE_REHOME:
-					self._hw_send("R", force=True)
-					self._last_mode_sent = MODE_REHOME
+			elif m == MODE_HOME:
+				if self._last_mode_sent != MODE_HOME:
+					self._hw_send("H", force=True)
+					self._last_mode_sent = MODE_HOME
 
 			elif m == MODE_IDLE:
 				# Tell Arduino to idle once; don't stream targets in idle
@@ -808,20 +989,34 @@ class GantrySim:
 					self._last_mode_sent = MODE_IDLE
 
 			elif m == MODE_TARGET:
-				self._hw_send(f"T,{tx:.1f},{ty:.1f}")
+				sx, sy = self._hw_xy(tx, ty)
+				self._hw_send(f"T,{sx:.1f},{sy:.1f}")
 				self._last_mode_sent = MODE_TARGET
 
 			elif m == MODE_SMART:
-				# Optional: include vx,vy if you want (Arduino ignores them by default)
-				# Here we just send zeros unless you compute them from schedule slope.
-				self._hw_send(f"U,{tx:.1f},{ty:.1f},0.0,0.0")
+				sx, sy = self._hw_xy(tx, ty)
+				self._hw_send(f"U,{sx:.1f},{sy:.1f},0.0,0.0")
 				self._last_mode_sent = MODE_SMART
-
+			
+			elif m == MODE_JOYSTICK:
+				if self._last_mode_sent != MODE_JOYSTICK:
+					self._hw_send("J,0,0")
+					self._last_mode_sent = MODE_JOYSTICK
 			else:
-				# C, S, M: high-level PC-only modes → stream targets as T
-				self._hw_send(f"T,{tx:.1f},{ty:.1f}")
+				sx, sy = self._hw_xy(tx, ty)
+				self._hw_send(f"T,{sx:.1f},{sy:.1f}")
 				self._last_mode_sent = m
+
 			self._last_hw_tx = now
+
+	# def _refresh_plane_dims(self):
+	# 	# Called when X_MAX/Y_MAX change or when swap_xy toggles.
+	# 	ax = self.ax  # set this in your canvas builder
+	# 	ax.set_xlim(0, self.X_MAX)
+	# 	ax.set_ylim(0, self.Y_MAX)
+	# 	# If you draw a background rect/wood or frame, update its width/height here.
+	# 	if hasattr(self, "frame_rect"):
+	# 		self.frame_rect.set_width(self.X_MAX)
 
 	# ---------------------------------
 	# Networking
@@ -892,7 +1087,7 @@ class GantrySim:
 # Embeddable Sim Canvas (Qt)
 # ===============================
 
-def build_sim_canvas(sim: GantrySim, get_smart_vx, get_smart_vy, get_show_trace):
+def build_sim_canvas(sim: GantrySim, get_smart_vx, get_smart_vy, get_show_trace, get_reveal):
 
 	BORDER = 18
 	DARK_BG   = (0.06, 0.07, 0.09) 
@@ -937,28 +1132,40 @@ def build_sim_canvas(sim: GantrySim, get_smart_vx, get_smart_vy, get_show_trace)
 	canvas.mpl_connect("draw_event", _sync_speed_axis_box)
 
 	# ---------- Tiled wood table background (under everything) ----------
-	table_w = sim.X_MAX + 100.0
-	table_h = sim.Y_MAX + 100.0
+	table_w = sim.X_MAX + 155.0
+	table_h = sim.Y_MAX + 125.0
 	table_extent = (-75.0, sim.X_MAX + 75.0, -50.0, sim.Y_MAX + 75.0)
-	try:
-		wood = mpimg.imread(WOOD_PATH)
-		# Tile up to roughly cover the extent
-		ty, tx = wood.shape[0], wood.shape[1]
-		# target tiling factors (heuristic: 512 px per ~500 mm)
-		tiles_x = max(1, int(math.ceil(table_w / 500.0)))
-		tiles_y = max(1, int(math.ceil(table_h / 500.0)))
-		wood_tiled = np.tile(wood, (tiles_y, tiles_x, 1)) if wood.ndim == 3 else np.tile(wood, (tiles_y, tiles_x))
-		ax.imshow(wood_tiled, extent=table_extent, origin="lower", zorder=0, interpolation="nearest")
-	except Exception:
-		# Fallback: just fill a subtle dark rectangle if image missing
-		ax.add_patch(Rectangle((table_extent[0], table_extent[2]),
-							table_w, table_h, facecolor="#1a1a1a", edgecolor="none", zorder=0))
+
+	wood = mpimg.imread(WOOD_PATH)
+	# Tile up to roughly cover the extent
+	ty, tx = wood.shape[0], wood.shape[1]
+	# target tiling factors (heuristic: 512 px per ~500 mm)
+	tiles_x = max(1, int(math.ceil(table_w / 500.0)))
+	tiles_y = max(1, int(math.ceil(table_h / 500.0)))
+	wood_tiled = np.tile(wood, (tiles_y, tiles_x, 1)) if wood.ndim == 3 else np.tile(wood, (tiles_y, tiles_x))
+	wood_im = ax.imshow(wood_tiled, extent=table_extent, origin="lower", zorder=0, interpolation="nearest")
 
 	# ---------- Low-alpha workspace overlay (over wood, under gantry) ----------
 	ws_rect = Rectangle((0, 0), sim.X_MAX, sim.Y_MAX,facecolor=(0, 0, 0, 0.2), edgecolor='none', zorder=1.5)
 	ax.add_patch(ws_rect)
 	logo = mpimg.imread(B_LOGO_PATH)
-	ax.imshow(logo, extent=(40.0, sim.X_MAX-40, 40.0, sim.Y_MAX-40), alpha=0.2, zorder=0, interpolation="nearest")
+
+	def rect_center_and_size(r):
+		cx = r.get_x() + r.get_width()/2.0
+		cy = r.get_y() + r.get_height()/2.0
+		return cx, cy, r.get_width(), r.get_height()
+
+	ih, iw = logo.shape[:2]      
+	cx, cy, rw, rh = rect_center_and_size(ws_rect)
+	cy -= 15
+	pad = 200
+	s = min((rw-pad)/iw, (rh-pad)/ih)
+	disp_w, disp_h = iw*s, ih*s
+
+	x0 = cx - disp_w/2.0; x1 = cx + disp_w/2.0
+	y0 = cy - disp_h/2.0; y1 = cy + disp_h/2.0
+
+	logo_im = ax.imshow(logo, extent=(x0,x1,y0,y1), alpha=0.2, zorder=0, interpolation="nearest")
 
 	_pred_cache = {"tx": None, "ty": None, "ts": 0.0, "xs": [], "ys": [], "eta": "—"}
 
@@ -1092,6 +1299,42 @@ def build_sim_canvas(sim: GantrySim, get_smart_vx, get_smart_vy, get_show_trace)
 
 	actual_path_line, = ax.plot([], [], '-', color=FG_LIGHT, alpha=0.28, linewidth=2.0, zorder=8)
 
+	# --- BLACK COVER that hides the sim (defaults hidden) ---
+	cover_rect = Rectangle(xy=(-75.0-5.0,-50.0-5.0), width=sim.X_MAX+150+10, height=sim.Y_MAX+125+12, facecolor='black', edgecolor='none',zorder=100, visible=False)
+	ax.add_patch(cover_rect)
+
+	ws_top_rect = Rectangle((0, 0), sim.X_MAX, sim.Y_MAX,facecolor=(0,0,0, 0.0), edgecolor='white', zorder=101, linewidth=5)
+	ax.add_patch(ws_top_rect)
+
+	wlogo = mpimg.imread(W_LOGO_PATH)
+	ih, iw = wlogo.shape[:2]      
+	cx, cy, rw, rh = rect_center_and_size(cover_rect)
+	cy -= 15
+	pad = 300
+	s = min((rw-pad)/iw, (rh-pad)/ih)
+	disp_w, disp_h = iw*s, ih*s
+
+	x0 = cx - disp_w/2.0; x1 = cx + disp_w/2.0
+	y0 = cy - disp_h/2.0; y1 = cy + disp_h/2.0
+	cover_logo = ax.imshow(wlogo, extent=(x0, x1, y0, y1), alpha=0.6, zorder=101, interpolation="nearest", visible=False)
+
+	# Cup overlays (center follows carriage):
+	#  - REVEAL ON: thin low-alpha red ring
+	reveal_cup = Circle((sim.X_MAX/2.0, sim.Y_MAX/2.0),
+		radius=CUP_RADIUS_MM, fill=False, linewidth=2.0,
+		edgecolor=(1.0, 0.0, 0.0, 0.35),  # low alpha red outline
+		zorder=102, visible=False
+	)
+	ax.add_patch(reveal_cup)
+
+	#  - REVEAL OFF: solid red outline, white fill
+	hidden_cup = Circle((sim.X_MAX/2.0, sim.Y_MAX/2.0),
+		radius=CUP_RADIUS_MM, fill=True,
+		facecolor='white', edgecolor='red', linewidth=2.0,
+		zorder=102, visible=False
+	)
+	ax.add_patch(hidden_cup)
+
 
 	def refresh_dims():
 		ax.set_xlim(-FRAME_MARGIN, sim.X_MAX + FRAME_MARGIN)
@@ -1105,6 +1348,14 @@ def build_sim_canvas(sim: GantrySim, get_smart_vx, get_smart_vy, get_show_trace)
 		# side carts X positions fixed on rails
 		side_cart_L.set_x(-RAIL_W - 3*CARR_H/4)
 		side_cart_R.set_x(sim.X_MAX + RAIL_W- CARR_H/4.0)
+
+		table_extent = (-75.0, sim.X_MAX + 75.0, -50.0, sim.Y_MAX + 75.0)
+
+		cover_rect.set_xy((table_extent[0]-2, table_extent[2]-2))
+		cover_rect.set_width(sim.X_MAX+150+4); cover_rect.set_height(sim.Y_MAX+125+4)
+		ws_top_rect.set_width(sim.X_MAX); ws_top_rect.set_height(sim.Y_MAX)
+		
+		wood_im.set_extent((table_extent))
 		
 		off = (CARR_H-RAIL_W)/2.0
 		top_hold_L.set_xy((off-RAIL_W - CARR_H, sim.Y_MAX + CARR_H/2.0))
@@ -1114,6 +1365,30 @@ def build_sim_canvas(sim: GantrySim, get_smart_vx, get_smart_vy, get_show_trace)
 		a_c, b_c = motor_centers()
 		motorA.center = a_c; motorB.center = b_c
 		motorA.set_radius(GEAR_RADIUS_MM); motorB.set_radius(GEAR_RADIUS_MM)
+
+		ih, iw = wlogo.shape[:2]      
+		cx, cy, rw, rh = rect_center_and_size(cover_rect)
+		cy -= 15
+		pad = 300
+		s = min((rw-pad)/iw, (rh-pad)/ih)
+		disp_w, disp_h = iw*s, ih*s
+
+		x0 = cx - disp_w/2.0; x1 = cx + disp_w/2.0
+		y0 = cy - disp_h/2.0; y1 = cy + disp_h/2.0
+		cover_logo.set_extent((x0, x1, y0, y1))
+
+		ih, iw = logo.shape[:2]      
+		cx, cy, rw, rh = rect_center_and_size(ws_rect)
+		cy -= 15
+		pad = 200
+		s = min((rw-pad)/iw, (rh-pad)/ih)
+		disp_w, disp_h = iw*s, ih*s
+
+		x0 = cx - disp_w/2.0; x1 = cx + disp_w/2.0
+		y0 = cy - disp_h/2.0; y1 = cy + disp_h/2.0
+
+		logo_im.set_extent((x0,x1,y0,y1))
+
 		# x_left  = -CARR_W/2.0
 		# x_right = sim.X_MAX + CARR_W/2.0
 		# idler_end_L.center = (x_left  - RAIL_W/2.0, sim.Y_MAX + CARR_H/2.0 + IDLER_RADIUS_MM)
@@ -1121,6 +1396,7 @@ def build_sim_canvas(sim: GantrySim, get_smart_vx, get_smart_vy, get_show_trace)
 
 	refresh_dims()
 	last_dims = {"x": sim.X_MAX, "y": sim.Y_MAX, "r": GEAR_RADIUS_MM}
+	last_flip = {"xy": sim.swap_xy, "x": sim.flip_x, "y": sim.flip_y}
 	last_version = -1
 
 	# Persist last smart viz until the next command
@@ -1175,7 +1451,6 @@ def build_sim_canvas(sim: GantrySim, get_smart_vx, get_smart_vy, get_show_trace)
 	def set_dash_offset(line: Line2D, offset_pts: float):
 		line.set_linestyle((offset_pts, DASH_STYLE[1]))
 
-	# --- mouse handlers (unchanged) ---
 	def on_motion(event):
 		if event.inaxes is not ax or event.xdata is None or event.ydata is None:
 			with sim.lock: sim.mouse_inside = False
@@ -1184,22 +1459,27 @@ def build_sim_canvas(sim: GantrySim, get_smart_vx, get_smart_vy, get_show_trace)
 		inside = (0.0 <= x <= sim.X_MAX) and (0.0 <= y <= sim.Y_MAX)
 		with sim.lock:
 			sim.mouse_inside = inside
-			if inside: sim.mouse_xy = (x, y)
+			if inside and sim.mouse_down: sim.mouse_xy = (x, y)
+
 	def on_leave(_):
 		with sim.lock: sim.mouse_inside = False
-	def on_click(event):
-		if event.inaxes is not ax or event.button != 1 or event.xdata is None or event.ydata is None: return
-		x, y = float(event.xdata), float(event.ydata)
-		if not (0.0 <= x <= sim.X_MAX and 0.0 <= y <= sim.Y_MAX): return
-		mode = sim.state.mode
-		if mode == MODE_SMART:
-			vx = float(get_smart_vx()); vy = float(get_smart_vy())
-			sim.cmd_q.put(f"{MODE_SMART},{x:.3f},{y:.3f},{vx:.3f},{vy:.3f}")
-		elif mode == MODE_TARGET:
-			sim.cmd_q.put(f"{MODE_TARGET},{x:.3f},{y:.3f}")
+
+	def on_press(event):
+		if event.inaxes is not ax: 
+			return
+		if event.button == 1:  # left button
+			with sim.lock: 
+				sim.mouse_down = True
+
+	def on_release(event):
+		if event.button == 1:
+			with sim.lock: 
+				sim.mouse_down = False
+
 	canvas.mpl_connect('motion_notify_event', on_motion)
 	canvas.mpl_connect('figure_leave_event', on_leave)
-	canvas.mpl_connect('button_press_event', on_click)
+	canvas.mpl_connect('button_press_event', on_press)
+	canvas.mpl_connect('button_release_event', on_release)
 
 	# === speed panel: colored line (solid Hermite + dotted tail) ===
 	lc_speed      = LineCollection([], cmap='inferno', norm=speed_norm, linewidths=2.0, alpha=0.95)
@@ -1287,6 +1567,10 @@ def build_sim_canvas(sim: GantrySim, get_smart_vx, get_smart_vy, get_show_trace)
 		if (last_dims["x"] != sim.X_MAX) or (last_dims["y"] != sim.Y_MAX) or (last_dims["r"] != GEAR_RADIUS_MM):
 			refresh_dims()
 			last_dims["x"], last_dims["y"], last_dims["r"] = sim.X_MAX, sim.Y_MAX, GEAR_RADIUS_MM
+		
+		if (last_flip["xy"] != sim.swap_xy or last_flip["x"] != sim.flip_x or last_flip["y"] != sim.flip_y):
+			refresh_dims()
+			last_flip["xy"], last_flip["x"], last_flip["y"] = sim.swap_xy, sim.flip_x, sim.flip_y
 
 		with sim.lock:
 			x, y   = sim.state.x, sim.state.y
@@ -1311,7 +1595,7 @@ def build_sim_canvas(sim: GantrySim, get_smart_vx, get_smart_vy, get_show_trace)
 		update_geometry(x, y)
 
 		center_dot.set_data([x], [y])
-		target_dot.set_data([tx], [ty])
+		target_dot.set_data([tx], [ty])	
 
 		r_indicator = GEAR_RADIUS_MM * 0.65
 		axA = motorA.center[0] + r_indicator * math.cos(-thA)
@@ -1345,7 +1629,31 @@ def build_sim_canvas(sim: GantrySim, get_smart_vx, get_smart_vy, get_show_trace)
 		show_latched = latched["has"] and (cmd_time == latched["cmd_time"])
 		show_smart_viz = smart_active or show_latched
 
-		if not show_smart_viz:
+		reveal_cup.center = (x, y)
+		hidden_cup.center = (x, y)
+		try:
+			reveal_on = bool(get_reveal())
+		except Exception:
+			reveal_on = False
+		
+		if reveal_on:
+			# Show true sim; subtle cup ring
+			cover_rect.set_visible(False)
+			if hasattr(cover_logo, "set_visible"):
+				cover_logo.set_visible(False)
+			reveal_cup.set_visible(True)
+			hidden_cup.set_visible(False)
+			ws_top_rect.set_visible(False)
+		else:
+			# Hide sim under the wood area: black mask + white logo + solid white-filled cup
+			cover_rect.set_visible(True)
+			if hasattr(cover_logo, "set_visible"):
+				cover_logo.set_visible(True)
+			ws_top_rect.set_visible(True)
+			reveal_cup.set_visible(False)
+			hidden_cup.set_visible(True)
+
+		if not show_smart_viz and reveal_on:
 			# Preview path as before
 			xs_prev, ys_prev, eta = sim.predict_to_target(max_secs=20.0, dt_step=DT*2.0)
 			path_line.set_data(xs_prev, ys_prev)
@@ -1542,6 +1850,94 @@ def build_sim_canvas(sim: GantrySim, get_smart_vx, get_smart_vy, get_show_trace)
 					and time.time() < sim.tx_blink_until)
 			tx_led.set_facecolor('limegreen' if blink else 'lightgray')
 
+
+		# Draw interception feedback overlay
+		with sim.lock:
+			feedback = sim.intercept_feedback
+			show_feedback = feedback is not None and time.time() < sim.feedback_display_until
+		
+		if show_feedback:
+			# Draw colored overlay
+			if feedback['success']:
+				# Green overlay for success
+				overlay_color = (0.0, 1.0, 0.0, 0.15)  # Low alpha green
+			else:
+				# Red overlay for failure
+				overlay_color = (1.0, 0.0, 0.0, 0.15)  # Low alpha red
+			
+			# Draw rectangle overlay
+			if not hasattr(update_plot, "feedback_rect"):
+				update_plot.feedback_rect = Rectangle(
+					(0, 0), sim.X_MAX, sim.Y_MAX,
+					linewidth=0, facecolor=overlay_color, zorder=100
+				)
+				ax.add_patch(update_plot.feedback_rect)
+			else:
+				update_plot.feedback_rect.set_facecolor(overlay_color)
+				update_plot.feedback_rect.set_visible(True)
+			
+			# Build feedback text
+			if feedback['success']:
+				feedback_text = f"INTERCEPTION SUCCESS - {feedback['catch_type']}\n"
+				feedback_text += f"Distance: {feedback['distance']:.1f}mm from center\n"
+				feedback_text += f"Ball overlap: {feedback['overlap_pct']:.0f}%\n"
+				feedback_text += f"Time in catch zone: {feedback['time_in_zone']:.3f}s"
+				text_color = 'lime'
+			else:
+				feedback_text = f"INTERCEPTION FAILED - {feedback['catch_type']}\n"
+				feedback_text += f"Distance: {feedback['distance']:.1f}mm (needed < {feedback['catch_radius']:.1f}mm)\n"
+				if feedback['catch_type'] == 'RIM_HIT':
+					feedback_text += f"Ball likely hit the rim\n"
+				feedback_text += f"Response time: {feedback['response_time']:.3f}s\n"
+				feedback_text += f"Travel distance: {feedback['travel_distance']:.1f}mm"
+				text_color = 'red'
+			
+			# Draw feedback text
+			if not hasattr(update_plot, "feedback_text"):
+				update_plot.feedback_text = ax.text(
+					sim.X_MAX / 2, sim.Y_MAX / 2, feedback_text,
+					ha='center', va='center', fontsize=16, weight='bold',
+					color=text_color, zorder=101,
+					bbox=dict(boxstyle='round,pad=1', facecolor='black', alpha=0.8)
+				)
+			else:
+				update_plot.feedback_text.set_text(feedback_text)
+				update_plot.feedback_text.set_color(text_color)
+				update_plot.feedback_text.set_visible(True)
+			
+			# Draw cup circle and impact point
+			if not hasattr(update_plot, "cup_circle"):
+				update_plot.cup_circle = Circle(
+					feedback['carriage_pos'], CUP_RADIUS_MM,
+					linewidth=2, edgecolor='white', facecolor='none', zorder=102
+				)
+				ax.add_patch(update_plot.cup_circle)
+			else:
+				update_plot.cup_circle.set_center(feedback['carriage_pos'])
+				update_plot.cup_circle.set_visible(True)
+			
+			if not hasattr(update_plot, "impact_marker"):
+				update_plot.impact_marker = ax.plot(
+					[feedback['impact_pos'][0]], [feedback['impact_pos'][1]],
+					marker='x', markersize=15, markeredgewidth=3,
+					color='yellow', zorder=103
+				)[0]
+			else:
+				update_plot.impact_marker.set_data(
+					[feedback['impact_pos'][0]], [feedback['impact_pos'][1]]
+				)
+				update_plot.impact_marker.set_visible(True)
+		else:
+			# Hide feedback elements when not showing
+			if hasattr(update_plot, "feedback_rect"):
+				update_plot.feedback_rect.set_visible(False)
+			if hasattr(update_plot, "feedback_text"):
+				update_plot.feedback_text.set_visible(False)
+			if hasattr(update_plot, "cup_circle"):
+				update_plot.cup_circle.set_visible(False)
+			if hasattr(update_plot, "impact_marker"):
+				update_plot.impact_marker.set_visible(False)
+
 		return ()
 
 	ani = FuncAnimation(fig, update_plot, interval=1000/60.0)
@@ -1560,15 +1956,15 @@ def run_control_panel(sim: GantrySim):
 	smart_vy_val = {"v": 200.0}
 
 	# Normal target (T)
-	tgt_x_val    = {"v": 100.0}
-	tgt_y_val    = {"v": 700.0}
+	tgt_x_val    = {"v": 150.0}
+	tgt_y_val    = {"v": 250.0}
 
 	# Smart target (U) — separate from normal target
-	smart_tgt_x_val = {"v": 700.0}
-	smart_tgt_y_val = {"v": 100.0}
+	smart_tgt_x_val = {"v": 150.0}
+	smart_tgt_y_val = {"v": 250.0}
 
-	cx_val       = {"v": sim.X_MAX/2.0}
-	cy_val       = {"v": sim.Y_MAX/2.0}
+	cx_val       = {"v": 0.0}
+	cy_val       = {"v": 0.0}
 	sqw_val      = {"v": min(300.0, sim.X_MAX)}
 	sqh_val      = {"v": min(300.0, sim.Y_MAX)}
 
@@ -1592,13 +1988,23 @@ def run_control_panel(sim: GantrySim):
 
 	def pair_row(label_left, spin_left, label_right, spin_right):
 		row = QtWidgets.QHBoxLayout()
-		row.addStretch(1)
 		row.addWidget(QtWidgets.QLabel(label_left))
 		row.addWidget(spin_left)
 		row.addSpacing(10)
 		row.addWidget(QtWidgets.QLabel(label_right))
 		row.addWidget(spin_right)
 		row.addStretch(1)
+		return row
+	
+	def pair_row_but(label_left, spin_left, label_right, spin_right, button):
+		row = QtWidgets.QHBoxLayout()
+		row.addWidget(QtWidgets.QLabel(label_left))
+		row.addWidget(spin_left)
+		row.addSpacing(10)
+		row.addWidget(QtWidgets.QLabel(label_right))
+		row.addWidget(spin_right)
+		row.addStretch(1)
+		row.addWidget(button)
 		return row
 
 	def pair_label_row(label_left, label_right):
@@ -1668,6 +2074,17 @@ def run_control_panel(sim: GantrySim):
 
 	root.addLayout(row_auth)
 
+	# --- Right sidebar (cards) ---
+	scroll = QtWidgets.QScrollArea()
+	scroll.setWidgetResizable(True)
+	root.addWidget(scroll, 1)
+
+	right_host = QtWidgets.QWidget()
+	right = QtWidgets.QVBoxLayout(right_host)
+	right.setContentsMargins(0,0,0,0)
+	right.setSpacing(12)
+	scroll.setWidget(right_host)
+
 	# ---------- HARDWARE I/O ----------
 	if 1:
 		hw_card = CollapsibleCard("HARDWARE I/O", start_collapsed=True, parent=w)
@@ -1706,7 +2123,7 @@ def run_control_panel(sim: GantrySim):
 		row_port.addWidget(btn_connect); row_port.addWidget(btn_disconnect)
 		c_hw.addLayout(row_port)
 		c_hw.addWidget(status_lbl)
-		root.addWidget(hw_card)
+		right.addWidget(hw_card)
 		_cards_sim_only.append(hw_card)
 
 	# ---------- GEOMETRY & PARAMS ----------
@@ -1722,6 +2139,14 @@ def run_control_panel(sim: GantrySim):
 		def on_motor_rpm(v):
 			global MOTOR_RPM_MAX
 			MOTOR_RPM_MAX = max(1.0, v)
+
+		reveal_chk = QtWidgets.QCheckBox("Reveal")
+		reveal_chk.setChecked(False)  # default OFF, as requested
+
+		# If you have a toolbar/row for controls:
+		row_reveal = QtWidgets.QHBoxLayout()
+		row_reveal.addStretch(1); row_reveal.addWidget(reveal_chk); row_reveal.addStretch(1)
+		c_geo.addLayout(row_reveal)
 
 		c_geo.addLayout(pair_label_row(f"Workspace X: {sim.X_MAX}",  f"Workspace Y: {sim.Y_MAX}"))
 		spin_gearr  = mk_spin({"v": GEAR_RADIUS_MM}, 0.5, 1.0, 200.0, on_gearr, decimals=2)
@@ -1775,7 +2200,32 @@ def run_control_panel(sim: GantrySim):
 		row_clear.addStretch(1)
 		c_geo.addLayout(row_clear)
 
-		root.addWidget(geo_card)
+		row_speed = QtWidgets.QHBoxLayout()
+		row_speed.addWidget(QtWidgets.QLabel("Max speed"))
+		speed_slider = QtWidgets.QSlider(QtCore.Qt.Horizontal)
+		speed_slider.setRange(0, 100)
+		speed_slider.setValue(20)  # default 60%
+		speed_label = QtWidgets.QLabel("20%")
+		# speed_slider.setFixedWidth(180)
+		row_speed.addWidget(speed_slider)
+		row_speed.addWidget(speed_label)
+		c_geo.addLayout(row_speed)
+
+		def apply_speed_pct(pct: int):
+			# Convert percent → mm/s cap and reflect in sim + Arduino
+			vmax_hw = motor_vmax_mm_s()     # mechanical/top theoretical in sim
+			new_v = max(1.0, (pct / 100.0) * vmax_hw)
+
+			# 1) Update sim’s own limit so path colors/physics match
+			sim.handle_command(f"P,MAX_V,{new_v}")
+
+			# 2) If streaming to Arduino, forward as well (one-shot on change)
+			if sim.send_arduino:
+				sim._hw_send(f"P,MAX_V,{new_v:.1f}", force=True)
+
+		speed_slider.valueChanged.connect(lambda v: (speed_label.setText(f"{v}%"), apply_speed_pct(int(v))))
+
+		right.addWidget(geo_card)
 
 	# ---------- TARGETS & SMART ----------
 	if 1:
@@ -1784,36 +2234,57 @@ def run_control_panel(sim: GantrySim):
 		tgt_card._button.setStyleSheet(tgt_card._button.styleSheet() + " text-align:center;")
 		c_tgt = tgt_card.content_layout()
 
+		def do_target():
+			x = tgt_x_val["v"]+sim.X_MAX/2; y = tgt_y_val["v"]+sim.Y_MAX/2
+			sim.handle_command(f"{MODE_TARGET},{x},{y}")
+
+		def do_smart():
+			x = smart_tgt_x_val["v"]+sim.X_MAX/2; y = smart_tgt_y_val["v"]+sim.Y_MAX/2
+			vx = smart_vx_val["v"];   vy = smart_vy_val["v"]
+			sim.handle_command(f"{MODE_SMART},{x},{y},{vx},{vy}")
+
+		def do_circle():
+			sim.handle_command(f"{MODE_CIRCLE},{cx_val['v']+sim.X_MAX/2},{cy_val['v']+sim.Y_MAX/2}")
+
+		def do_square():
+			sim.handle_command(f"{MODE_SQUARE},{sqw_val['v']},{sqh_val['v']}")
+
 		# Normal Target (T)
+		c_tgt.addWidget(QtWidgets.QLabel(f'Targets 0 Centred, X: -{sim.X_MAX/2} to {sim.X_MAX/2}, Y: -{sim.Y_MAX/2} to {sim.Y_MAX/2} (mm)'))
 		c_tgt.addWidget(QtWidgets.QLabel('Normal Target'))
-		spin_tx = mk_spin(tgt_x_val, 5.0, 0.0, 10000.0, lambda _: None, decimals=1)
-		spin_ty = mk_spin(tgt_y_val, 5.0, 0.0, 10000.0, lambda _: None, decimals=1)
-		c_tgt.addLayout(pair_row("Target X", spin_tx, "Target Y", spin_ty))
+		spin_tx = mk_spin(tgt_x_val, 5.0, -10000.0, 10000.0, lambda _: None, decimals=1)
+		spin_ty = mk_spin(tgt_y_val, 5.0, -10000.0, 10000.0, lambda _: None, decimals=1)
+		target_b = QtWidgets.QPushButton("Send")
+		target_b.clicked.connect(do_target)
+		c_tgt.addLayout(pair_row_but("X", spin_tx, "Y", spin_ty, target_b))
 
 		# Smart Target (U)
-		c_tgt.addWidget(QtWidgets.QLabel('Smart Target'))
-		spin_stx = mk_spin(smart_tgt_x_val, 5.0, 0.0, 10000.0, lambda _: None, decimals=1)
-		spin_sty = mk_spin(smart_tgt_y_val, 5.0, 0.0, 10000.0, lambda _: None, decimals=1)
-		c_tgt.addLayout(pair_row("Smart Target X", spin_stx, "Smart Target Y", spin_sty))
-
-		# Intercept velocity for Smart (U)
+		c_tgt.addWidget(QtWidgets.QLabel('Smart Target (Set Intercept Velocity)'))
+		spin_stx = mk_spin(smart_tgt_x_val, 5.0, -10000.0, 10000.0, lambda _: None, decimals=1)
+		spin_sty = mk_spin(smart_tgt_y_val, 5.0, -10000.0, 10000.0, lambda _: None, decimals=1)
+		c_tgt.addLayout(pair_row("X", spin_stx, "Y", spin_sty))
 		spin_svx = mk_spin(smart_vx_val, 10.0, -5000.0, 5000.0, lambda _: None, decimals=1)
 		spin_svy = mk_spin(smart_vy_val, 10.0, -5000.0, 5000.0, lambda _: None, decimals=1)
-		c_tgt.addLayout(pair_row("Intercept vx", spin_svx, "Intercept vy", spin_svy))
+		smart_b = QtWidgets.QPushButton("Send Smart")
+		smart_b.clicked.connect(do_smart)
+		c_tgt.addLayout(pair_row_but("vx", spin_svx, "vy", spin_svy, smart_b))
 		
-
 		# ---------- CIRCLE & SQUARE ----------
 		c_tgt.addWidget(QtWidgets.QLabel('Circular Path'))
-		spin_cx = mk_spin(cx_val, 5.0, 0.0, 10000.0, lambda _: None, decimals=1)
-		spin_cy = mk_spin(cy_val, 5.0, 0.0, 10000.0, lambda _: None, decimals=1)
-		c_tgt.addLayout(pair_row("Circle X", spin_cx, "Circle Y", spin_cy))
+		spin_cx = mk_spin(cx_val, 5.0, -10000.0, 10000.0, lambda _: None, decimals=1)
+		spin_cy = mk_spin(cy_val, 5.0, -10000.0, 10000.0, lambda _: None, decimals=1)
+		circle_b = QtWidgets.QPushButton("Run Circle")
+		circle_b.clicked.connect(do_circle)
+		c_tgt.addLayout(pair_row_but("Centre X", spin_cx, "Centre Y", spin_cy, circle_b))
 
-		c_tgt.addWidget(QtWidgets.QLabel('Square Path'))
+		c_tgt.addWidget(QtWidgets.QLabel('Rect Path'))
 		spin_sw = mk_spin(sqw_val, 5.0, 1.0, 10000.0, lambda _: None, decimals=1)
 		spin_sh = mk_spin(sqh_val, 5.0, 1.0, 10000.0, lambda _: None, decimals=1)
-		c_tgt.addLayout(pair_row("Square W", spin_sw, "Square H", spin_sh))
+		square_b = QtWidgets.QPushButton("Run Rect")
+		square_b.clicked.connect(do_square)
+		c_tgt.addLayout(pair_row_but("Width", spin_sw, "Height", spin_sh, square_b))
 
-		root.addWidget(tgt_card)
+		right.addWidget(tgt_card)
 		_cards_sim_only.append(tgt_card)
 
 	# ---------- QUICK TEST ----------
@@ -1835,10 +2306,10 @@ def run_control_panel(sim: GantrySim):
 		btn_cancel = QtWidgets.QPushButton("Cancel Pending Sequence")
 		row_btns = QtWidgets.QHBoxLayout(); row_btns.addWidget(btn_seq); row_btns.addWidget(btn_cancel)
 		c_tests.addLayout(row_btns)
-		root.addWidget(tests_card)
+		right.addWidget(tests_card)
 		_cards_sim_only.append(tests_card)
 
-	root.addStretch(1)
+	right.addStretch(1)
 	for card in (hw_card, geo_card, tgt_card, tests_card):
 		card.setSizePolicy(QtWidgets.QSizePolicy.Preferred, QtWidgets.QSizePolicy.Maximum)
 
@@ -1851,29 +2322,10 @@ def run_control_panel(sim: GantrySim):
 
 		add_btn(0, 0, "Idle (I)",   lambda: sim.handle_command(MODE_IDLE))
 		add_btn(0, 1, "Stop (X)",   lambda: sim.handle_command(MODE_STOP))
-		add_btn(1, 0, "Rehome (R)", lambda: sim.handle_command(MODE_REHOME))
+		add_btn(1, 0, "Home (H)", lambda: sim.handle_command(MODE_HOME))
 		add_btn(1, 1, "Mouse (M)",  lambda: sim.handle_command(MODE_MOUSE))
-
-		def do_target():
-			x = tgt_x_val["v"]; y = tgt_y_val["v"]
-			sim.handle_command(f"{MODE_TARGET},{x},{y}")
-
-		def do_smart():
-			x = smart_tgt_x_val["v"]; y = smart_tgt_y_val["v"]
-			vx = smart_vx_val["v"];   vy = smart_vy_val["v"]
-			sim.handle_command(f"{MODE_SMART},{x},{y},{vx},{vy}")
-
-		def do_circle():
-			sim.handle_command(f"{MODE_CIRCLE},{cx_val['v']},{cy_val['v']}")
-
-		def do_square():
-			sim.handle_command(f"{MODE_SQUARE},{sqw_val['v']},{sqh_val['v']}")
-
-		add_btn(2, 0, "Send Target (T)", do_target)
-		add_btn(2, 1, "Send Smart (U)",  do_smart)
-		add_btn(3, 0, "Circle (C)", do_circle)
-		add_btn(3, 1, "Square (S)", do_square)
-		add_btn(4, 0, "Clear Predictions", lambda: sim.clear_received_intercepts())
+		add_btn(2, 0, "Joystick (J)",  lambda: sim.handle_command(MODE_JOYSTICK))
+		add_btn(2, 1, "Clear", lambda: sim.clear_received_intercepts())
 		root.addLayout(grid)
 		_cards_sim_only.append(grid)
 
@@ -1898,6 +2350,9 @@ def run_control_panel(sim: GantrySim):
 			st = sim.state
 			return (abs(st.x - tx) <= SNAP_POS and abs(st.y - ty) <= SNAP_POS
 					and abs(st.vx) <= SNAP_VEL and abs(st.vy) <= SNAP_VEL)
+	
+	def get_reveal():
+		return reveal_chk.isChecked()
 
 	def start_seq():
 		if seq["active"]: return
@@ -1971,7 +2426,7 @@ def run_control_panel(sim: GantrySim):
 	_panel_refresh.start(100)
 
 	# Return widget + getters used by sim click handler
-	return (w, lambda: smart_vx_val["v"], lambda: smart_vy_val["v"], lambda: show_trace_val["v"])
+	return (w, lambda: smart_vx_val["v"], lambda: smart_vy_val["v"], lambda: show_trace_val["v"], get_reveal)
 # ===============================
 # Main Window (dockable panel)
 # ===============================
@@ -1982,8 +2437,8 @@ class MainWindow(QtWidgets.QMainWindow):
 		self.setWindowTitle("Thesis Digital Twin")
 
 		# Build control panel first to pass getters into the sim canvas
-		panel_widget, get_svx, get_svy, get_show_trace = run_control_panel(sim)
-		fig, canvas = build_sim_canvas(sim, get_svx, get_svy, get_show_trace)
+		panel_widget, get_svx, get_svy, get_show_trace, get_reveal = run_control_panel(sim)
+		fig, canvas = build_sim_canvas(sim, get_svx, get_svy, get_show_trace, get_reveal)
 
 		# Central: sim canvas
 		self.setCentralWidget(canvas)
@@ -1999,17 +2454,17 @@ class MainWindow(QtWidgets.QMainWindow):
 		self._keep = (fig, canvas, dock, panel_widget)
 
 def load_scene_config():
-	cfg_path = pathlib.Path(__file__).resolve().parents[1] / "Ball_Tracking" / "plane_wizard_state.json" 
+	cfg_path = pathlib.Path(__file__).resolve().parents[1] / "Arduino" / "gantry_settings.json" 
 	try:
 		with open(cfg_path, "r", encoding="utf-8") as f:
 			data = json.load(f)
-			plane = data["plane"]
-			X_MAX = plane["width_m"]*1000
-			Y_MAX = plane["length_m"]*1000
+			X_MAX = data["MAX_X"]
+			Y_MAX = data["MAX_Y"]
+			MARGIN = data["MARGIN"]
 	except Exception:
 		pass
 
-	return [X_MAX, Y_MAX]
+	return [X_MAX, Y_MAX, MARGIN]
 
 # ===============================
 # Main
