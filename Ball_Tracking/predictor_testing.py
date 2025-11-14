@@ -1,7 +1,8 @@
 """
 Predictor Testing Tab for Review Wizard
 Full tab with plots on left, controls embedded in right panel via context stack.
-ENHANCED: Parameter sweep testing, ensemble averaging, and PolyFit predictor support.
+ENHANCED: Parameter sweep testing, ensemble averaging, PolyFit predictor support,
+separate run/clear for each test type, color gradients for sweeps, 1m distance cap.
 """
 
 import numpy as np
@@ -12,6 +13,8 @@ from collections import defaultdict
 from Ball_Tracking.ekf import KalmanFilter3D, EKF3DDrag, BallisticLSQ, SimpleBallisticPolyfit
 from Ball_Tracking.graphics_objects import _mask_radius_from_plane_center, CollapsibleCard
 from Ball_Tracking.plane_wizard import _depth_to_points_decimate
+import matplotlib.pyplot as plt
+import matplotlib.colors as mcolors
 
 # Predictor configuration
 PREDICTOR_CONFIGS = {
@@ -51,7 +54,7 @@ PREDICTOR_CONFIGS = {
 		'color': (255, 165, 0),  # Orange
 		'enabled': True,
 		'params': {
-			'beta': {'default': 0.0355, 'min': 0.0, 'max': 0.2},
+			'beta_drag': {'default': 0.0355, 'min': 0.0, 'max': 0.2},
 			'Q_pos': {'default': 1e-4, 'min': 1e-6, 'max': 1e-2},
 			'Q_vel': {'default': 5e-2, 'min': 1e-4, 'max': 1.0},
 			'R_xyz_0': {'default': 3e-4, 'min': 1e-6, 'max': 1e-2},
@@ -77,10 +80,13 @@ DEFAULT_PARAMS = {
 	'Q_pos': 1e-4,
 	'Q_vel': 5e-2,
 	'R_xyz': (3e-4, 3e-4, 3e-3),
-	'beta': 0.0355,
+	'beta_drag': 0.0355,
 	'gamma': 0.0355,
 	'max_points': 64
 }
+
+# Maximum distance to display (1 meter)
+MAX_DISPLAY_DISTANCE = 1.0
 
 
 class PredictorTestTab(QtWidgets.QWidget):
@@ -99,6 +105,16 @@ class PredictorTestTab(QtWidgets.QWidget):
 		# Parameter sweep state
 		self.param_sweep_results = {}  # {predictor_id: {param_value: [results]}}
 		self.current_param_sweep = None  # {'predictor': id, 'param': name, 'values': [...]}
+		self.param_sweep_plot_items = []  # Store plot items for param sweep
+		# Parameter optimisation state
+		self.optimisation_results = {}  # Store optimisation run data
+		self.optimisation_best_params = {}  # Best parameters found
+		self.optimisation_log = []  # Log of optimisation steps
+		
+		# Parameter optimisation state
+		self.optimisation_results = {}  # Store optimisation run data
+		self.optimisation_best_params = {}  # Best parameters found
+		self.optimisation_log = []  # Log of optimisation steps
 		
 		# Ensemble state
 		self.ensemble_predictors = set()  # Set of predictor IDs to ensemble
@@ -140,6 +156,9 @@ class PredictorTestTab(QtWidgets.QWidget):
 		# Scatter plots for each predictor (including parameter sweep variations)
 		self.predictor_scatters = {}
 		self.predictor_lines = {}
+
+		self.recorded_scatter = {}
+		self.recorded_line = {}
 		
 		# Ensemble average scatter/line (white)
 		self.ensemble_scatter = pg.ScatterPlotItem(
@@ -175,21 +194,43 @@ class PredictorTestTab(QtWidgets.QWidget):
 			self.plane_plot.addItem(line)
 			self.predictor_lines[pred_id] = line
 		
+		record_line = pg.PlotDataItem(pen=pg.mkPen((255,255,100, 200), width=2.5, style=QtCore.Qt.DashLine))
+		self.plane_plot.addItem(record_line)
+		self.recorded_line[0] = record_line
+
+		# Scatter plot for points
+		record_scatter = pg.ScatterPlotItem(size=8,pen=pg.mkPen((255,255,100, 200), width=1),brush=pg.mkBrush((255,255,100, 200)))
+		self.plane_plot.addItem(record_scatter)
+		self.recorded_scatter[pred_id] = record_scatter
+		
+		# Legend for parameter sweep (will be added dynamically)
+		self.param_legend_text = pg.TextItem(anchor=(0, 1))
+		self.plane_plot.addItem(self.param_legend_text)
+		self.param_legend_text.setVisible(False)
+		
 		heatmap_layout.addWidget(self.plane_plot)
-		main_layout.addWidget(heatmap_group, stretch=3)  # Large square plot gets more stretch
+		main_layout.addWidget(heatmap_group, stretch=3)
 		
 		# RIGHT: Distance plot - THIN VERTICAL with iterations starting at 0 on top left
 		distance_group = QtWidgets.QGroupBox("Distance from True Intercept")
 		distance_layout = QtWidgets.QVBoxLayout(distance_group)
 		
 		self.distance_plot = pg.PlotWidget()
-		self.distance_plot.setLabel('left', 'Iteration')  # Swapped: iteration is now vertical
-		self.distance_plot.setLabel('bottom', 'Distance (m)')  # Distance is now horizontal
+		self.distance_plot.setLabel('left', 'Iteration')
+		self.distance_plot.setLabel('bottom', 'Distance (m)')
 		self.distance_plot.showGrid(x=True, y=True, alpha=0.3)
 		self.distance_plot.invertY()  # Invert Y-axis so iteration 0 is at top
 		
+		# Set x-axis range to cap at 1m
+		self.distance_plot.setXRange(0, MAX_DISPLAY_DISTANCE)
+		
 		# Line plots for each predictor
 		self.distance_curves = {}
+		self.recorded_curve = {}
+
+		# self.recorded_scatter[0].setVisible(True)
+		# self.recorded_line[0].setVisible(True)
+		# self.recorded_curve[0].setVisible(True)
 		
 		# Ensemble distance curve (white)
 		self.ensemble_distance_curve = self.distance_plot.plot(
@@ -208,7 +249,7 @@ class PredictorTestTab(QtWidgets.QWidget):
 			self.distance_curves[pred_id] = curve
 		
 		distance_layout.addWidget(self.distance_plot)
-		main_layout.addWidget(distance_group, stretch=1)  # Thin vertical plot gets less stretch
+		main_layout.addWidget(distance_group, stretch=1)
 		
 		# Draw plane boundary and projected points
 		self._update_visualizations()
@@ -329,43 +370,47 @@ class PredictorTestTab(QtWidgets.QWidget):
 		
 		self.current_ball_marker.setData([p_uv[0]], [p_uv[1]])
 		
-		# Draw point cloud if available
-		self._draw_ball_point_cloud(idx)
-	
-	def _draw_ball_point_cloud(self, idx):
-		"""Draw detected ball points as scatter plot in UV coordinates."""
-		if not self.wizard or not self.wizard.data:
-			return
-		
-		meta = self.wizard._meta_at(idx)
-		if not meta or 'ball_pts' not in meta:
-			return
-		
-		ball_pts = meta.get('ball_pts')
-		if ball_pts is None or len(ball_pts) == 0:
-			return
-		
-		# Convert ball points from world to UV coordinates
-		pts_world = np.array(ball_pts)
-		pts_uv = []
-		
-		for pt in pts_world:
-			pt_uv = self._world_to_uv(pt)
-			if pt_uv is not None:
-				pts_uv.append(pt_uv)
-		
-		if len(pts_uv) == 0:
-			return
-		
-		pts_uv = np.array(pts_uv)
-		
-		# Update scatter plot
-		self.sp_uv.setData(
-			pts_uv[:, 0], pts_uv[:, 1],
-			pen=None,
-			brush=pg.mkBrush(100, 200, 255, 100),
-			size=3
-		)
+		depth_u16 = self.wizard.data.depth_frames[idx]
+		intr  = self.wizard.data.intrinsics
+		scale = float(self.wizard.data.depth_scale or 0.001)
+		P = _depth_to_points_decimate(depth_u16, intr, scale, 3)
+
+		pl = self.wizard.data.table_plane
+		m8 = _mask_radius_from_plane_center(pl.p0, P, 2)
+		P_w = P[m8]
+		brushes = None
+
+		if pl is not None and P_w is not None and P_w.size:
+			D = P_w - pl.p0[None, :]
+			UVN = D @ pl.R_w
+			U, N, V = UVN[:, 0], UVN[:, 1], UVN[:, 2]
+
+			rgba = np.ones((UVN.shape[0], 4), float)  # [0..1]
+
+			z = P_w[:, 1].astype(np.float32)
+			z0, z1 = np.percentile(z, [2.0, 98.0])
+			z = np.clip((z - z0) / max(1e-6, (z1 - z0)), 0.0, 1.0)
+			rgba[:, 0] = z
+			rgba[:, 1] = 1.0 - np.abs(z - 0.5) * 2.0
+			rgba[:, 2] = 1.0 - z
+			rgba[:, 3] = 0.3 + 0.5*z
+
+			# Quantize → pg brushes (same pattern you use in Plane Wizard)
+			rgb255 = np.clip((rgba[:, :3] * 255.0), 0, 255).astype(np.uint8)
+			a255   = np.clip((rgba[:, 3] * 255.0), 0, 255).astype(np.uint8)
+			uniq = {}
+			brushes = []
+			for (r, g, b, a) in np.c_[rgb255, a255]:
+				key = (int(r)//32, int(g)//32, int(b)//32, int(a)//64)
+				if key not in uniq:
+					uniq[key] = pg.mkBrush(int(r), int(g), int(b), int(a))
+				brushes.append(uniq[key])
+
+			self.sp_uv.setData(U, V, brush=brushes, pen=None, size=3)
+			self.plane_plot.disableAutoRange(pg.ViewBox.XYAxes)
+		else:
+			for it in (self.sp_uv):
+				it.setData([], [])
 	
 	def _on_plane_clicked(self, event):
 		"""Handle mouse clicks on plane plot to set true intercept."""
@@ -404,7 +449,10 @@ class PredictorTestTab(QtWidgets.QWidget):
 	
 	def _create_predictor(self, pred_id, param_overrides=None):
 		"""Create predictor instance with given parameters."""
-		g = np.array([0.0, 9.81, 0.0])
+		plane = self.wizard.data.table_plane
+		n = np.array(plane.n, float)
+		n /= (np.linalg.norm(n) + 1e-12)
+		g = -9.81 * n
 		
 		# Get default params
 		params = DEFAULT_PARAMS.copy()
@@ -437,7 +485,7 @@ class PredictorTestTab(QtWidgets.QWidget):
 		elif pred_id == 'EKF':
 			return EKF3DDrag(
 				g=g,
-				beta_drag=params['beta'],
+				beta_drag=params['beta_drag'],
 				Q_pos=params['Q_pos'],
 				Q_vel=params['Q_vel'],
 				R_xyz=params['R_xyz']
@@ -451,37 +499,23 @@ class PredictorTestTab(QtWidgets.QWidget):
 		else:
 			raise ValueError(f"Unknown predictor: {pred_id}")
 	
-	def _run_test(self):
-		"""Run the predictor test on current session data."""
-		if self.true_intercept is None:
-			QtWidgets.QMessageBox.warning(
-				self, "No True Intercept",
-				"Please double-click on the UV plane to set the true interception point."
-			)
-			return
-		
-		if not self.wizard or not self.wizard.data or not self.wizard.data.meta:
-			QtWidgets.QMessageBox.warning(
-				self, "No Data",
-				"Please load a session first."
-			)
-			return
-		
-		# Check if parameter sweep is active
-		if hasattr(self, 'controls_panel') and self.controls_panel.param_test_card._content.isVisible():
-			self._run_parameter_sweep()
-		else:
-			self._run_single_test()
-	
-	def _run_single_test(self):
-		"""Run test with current parameter values."""
+	def _run_comparative_test(self):
+		"""Run comparative test with all selected predictors."""
 		self.is_running = True
-		self._clear_results()
+		self._clear_comparative_results()
 		
 		# Create predictors for each enabled configuration
 		for pred_id, config in PREDICTOR_CONFIGS.items():
 			if config['enabled']:
 				self.predictors[pred_id] = self._create_predictor(pred_id)
+		
+		if len(self.predictors) == 0:
+			QtWidgets.QMessageBox.warning(
+				self, "No Predictors Selected",
+				"Please enable at least one predictor for comparative testing."
+			)
+			self.is_running = False
+			return
 		
 		# Get detection data
 		detections = self._get_detection_data()
@@ -503,16 +537,12 @@ class PredictorTestTab(QtWidgets.QWidget):
 		# Run prediction loop
 		self._run_prediction_loop(detections)
 		
-		# Check for ensemble averaging
-		if hasattr(self, 'controls_panel') and len(self.ensemble_predictors) > 0:
-			self._compute_ensemble_average()
-		
 		# Update visualizations
 		self._update_plots()
 		self._update_summary()
 		
 		self.is_running = False
-		print("Test complete")
+		print("Comparative test complete")
 	
 	def _run_parameter_sweep(self):
 		"""Run parameter sweep test."""
@@ -561,7 +591,7 @@ class PredictorTestTab(QtWidgets.QWidget):
 		param_values = np.linspace(min_val, max_val, n_steps)
 		
 		# Clear previous results
-		self._clear_results()
+		self._clear_param_sweep_results()
 		self.param_sweep_results[pred_id] = {}
 		
 		# Get detection data
@@ -572,9 +602,6 @@ class PredictorTestTab(QtWidgets.QWidget):
 				self, "Insufficient Data",
 				f"Need at least 3 detections, found {len(detections)}."
 			)
-			if hasattr(self, 'controls_panel'):
-				self.controls_panel.run_btn.setEnabled(True)
-				self.controls_panel.progress_bar.setVisible(False)
 			return
 		
 		# Run test for each parameter value
@@ -619,7 +646,7 @@ class PredictorTestTab(QtWidgets.QWidget):
 						results.append({
 							'iteration': j,
 							'point': intercept_uv.copy(),
-							'distance': distance
+							'distance': min(distance, MAX_DISPLAY_DISTANCE)  # Cap at 1m
 						})
 				
 				# Update with measurement
@@ -635,11 +662,114 @@ class PredictorTestTab(QtWidgets.QWidget):
 		
 		panel.progress_bar.setVisible(False)
 		
+		# Store sweep info for legend
+		self.current_param_sweep = {
+			'predictor': pred_id,
+			'param': param_name,
+			'values': param_values
+		}
+		
 		# Update visualizations with parameter sweep results
-		self._update_plots_param_sweep(pred_id, param_values)
+		self._update_plots_param_sweep(pred_id, param_values, param_name)
 		self._update_summary_param_sweep(pred_id, param_values, param_name)
 		
 		print(f"Parameter sweep complete: {n_steps} values tested")
+	
+	def _run_ensemble_test(self):
+		"""Run ensemble averaging test."""
+		if len(self.ensemble_predictors) == 0:
+			QtWidgets.QMessageBox.warning(
+				self, "No Predictors Selected",
+				"Please select at least one predictor for ensemble averaging."
+			)
+			return
+		
+		self.is_running = True
+		self._clear_ensemble_results()
+		
+		# Create predictors for ensemble
+		ensemble_preds = {}
+		for pred_id in self.ensemble_predictors:
+			ensemble_preds[pred_id] = self._create_predictor(pred_id)
+		
+		# Get detection data
+		detections = self._get_detection_data()
+		
+		if len(detections) < 3:
+			QtWidgets.QMessageBox.warning(
+				self, "Insufficient Data",
+				f"Need at least 3 detections, found {len(detections)}."
+			)
+			self.is_running = False
+			return
+		
+		# Initialize predictors
+		init_mode_checked = hasattr(self, 'controls_panel') and \
+							self.controls_panel.chk_init_mode.isChecked()
+		
+		if init_mode_checked:
+			init_obs = [(detections[j][0], detections[j][1]) for j in range(min(3, len(detections)))]
+		else:
+			init_obs = [(detections[0][0], detections[0][1])]
+		
+		for pred in ensemble_preds.values():
+			pred.initialize(init_obs)
+		
+		# Run prediction loop with ensemble averaging
+		panel = self.controls_panel.ensemble_panel
+		panel.progress_bar.setVisible(True)
+		panel.progress_bar.setMaximum(len(detections))
+		
+		for i, (t, p_world, is_meas) in enumerate(detections):
+			if i == 0:
+				panel.progress_bar.setValue(i + 1)
+				continue
+			
+			# Compute dt from previous detection
+			dt = t - detections[i-1][0]
+			
+			# Collect predictions from all ensemble members
+			intercepts_uv = []
+			for pred_id, predictor in ensemble_preds.items():
+				if hasattr(predictor, 'predict'):
+					predictor.predict(dt)
+				
+				# Get intercept prediction
+				intercept_world = self._predict_intercept(predictor)
+				
+				if intercept_world is not None:
+					intercept_uv = self._world_to_uv(intercept_world)
+					if intercept_uv is not None:
+						intercepts_uv.append(intercept_uv)
+			
+			# Compute ensemble average
+			if len(intercepts_uv) > 0:
+				avg_intercept = np.mean(intercepts_uv, axis=0)
+				distance = np.linalg.norm(avg_intercept - self.true_intercept)
+				self.ensemble_results.append({
+					'iteration': i,
+					'point': avg_intercept.copy(),
+					'distance': min(distance, MAX_DISPLAY_DISTANCE)  # Cap at 1m
+				})
+			
+			# Update with measurement
+			if is_meas:
+				for predictor in ensemble_preds.values():
+					if hasattr(predictor, 'update_xyz'):
+						predictor.update_xyz(p_world)
+			
+			# Update progress
+			panel.progress_bar.setValue(i + 1)
+			QtWidgets.QApplication.processEvents()
+		
+		panel.progress_bar.setVisible(False)
+		
+		# Update visualizations
+		self._update_plots()
+		self._update_ensemble_summary()
+		
+		self.is_running = False
+		print(f"Ensemble test complete with {len(self.ensemble_predictors)} predictors")
 	
 	def _create_param_override(self, pred_id, param_name, param_value):
 		"""Create parameter override dictionary."""
@@ -701,7 +831,7 @@ class PredictorTestTab(QtWidgets.QWidget):
 						self.test_results[pred_id].append({
 							'iteration': i,
 							'point': intercept_uv.copy(),
-							'distance': distance
+							'distance': min(distance, MAX_DISPLAY_DISTANCE)  # Cap at 1m
 						})
 			
 			# Update with measurement
@@ -716,69 +846,27 @@ class PredictorTestTab(QtWidgets.QWidget):
 		
 		panel.progress_bar.setVisible(False)
 	
-	def _compute_ensemble_average(self):
-		"""Compute ensemble average of selected predictors."""
-		if len(self.ensemble_predictors) == 0:
-			return
-		
-		# Get results from ensemble predictors
-		ensemble_data = []
-		for pred_id in self.ensemble_predictors:
-			if pred_id in self.test_results and len(self.test_results[pred_id]) > 0:
-				ensemble_data.append(self.test_results[pred_id])
-		
-		if len(ensemble_data) == 0:
-			return
-		
-		# Find common iterations
-		min_len = min(len(results) for results in ensemble_data)
-		
-		# Compute averages
-		self.ensemble_results = []
-		for i in range(min_len):
-			points = [results[i]['point'] for results in ensemble_data]
-			avg_point = np.mean(points, axis=0)
-			distance = np.linalg.norm(avg_point - self.true_intercept)
-			
-			self.ensemble_results.append({
-				'iteration': ensemble_data[0][i]['iteration'],
-				'point': avg_point,
-				'distance': distance
-			})
-		
-		print(f"Ensemble average computed from {len(self.ensemble_predictors)} predictors")
-	
 	def _predict_intercept(self, predictor):
+		"""Get intercept prediction from a predictor instance (world coords)."""
 		if not self.wizard or not self.wizard.data or not self.wizard.data.table_plane:
 			return None
 
 		plane = self.wizard.data.table_plane
-		p0 = np.array(plane.p0)          # point on plane
-		n  = np.array(plane.n, float)    # plane normal
-		n /= np.linalg.norm(n) + 1e-12   # normalize
+		n = np.array(plane.n, float)
+		n /= (np.linalg.norm(n) + 1e-12)
+		d = -np.dot(n, plane.p0)  # plane: n·x + d = 0
 
-		# Compute d for plane equation n·p + d = 0
-		d = plane.d
+		try:
+			if hasattr(predictor, "predict_intercept_with_plane"):
+				# Same signature / behaviour as the old tester
+				result = predictor.predict_intercept_with_plane(n, d, t_max=2.0, step=0.01)
+				if result is not None:
+					t_hit, p_hit = result
+					if p_hit is not None:
+						return np.asarray(p_hit[:3], float)
 
-		# Use predictor's method correctly: (n, d) and unpack (t_hit, p_hit)
-		if hasattr(predictor, 'predict_intercept_with_plane'):
-			t_hit, p_hit = predictor.predict_intercept_with_plane(n, d)
-			if p_hit is not None:
-				return p_hit
-
-		# Fallback (optional): simulate_trajectory API differs by class; handle common names
-		if hasattr(predictor, 'simulate_trajectory'):
-			# Kalman/EKF in ekf.py: simulate_trajectory(T, step, stop_on_plane=None, ...)
-			try:
-				traj = predictor.simulate_trajectory(2.0, step=0.01, stop_on_plane=(n, d))
-			except TypeError:
-				# Other implementations might use named args t_max/dt
-				traj = predictor.simulate_trajectory(t_max=2.0, dt=0.01)
-			if traj is not None and len(traj) > 0:
-				# Return the first point that crosses the plane
-				for pt in traj:
-					if float(n @ pt + d) <= 0.0:
-						return pt
+		except Exception as e:
+			print(f"[PredictorTestTab] Intercept prediction failed: {e}")
 
 		return None
 
@@ -795,13 +883,11 @@ class PredictorTestTab(QtWidgets.QWidget):
 		
 		return detections
 	
-	def _clear_results(self):
-		"""Clear all test results."""
+	def _clear_comparative_results(self):
+		"""Clear comparative test results only."""
 		self.test_results.clear()
-		self.param_sweep_results.clear()
-		self.ensemble_results.clear()
 		
-		# Clear plots
+		# Clear comparative plots
 		for scatter in self.predictor_scatters.values():
 			scatter.clear()
 		for line in self.predictor_lines.values():
@@ -809,15 +895,52 @@ class PredictorTestTab(QtWidgets.QWidget):
 		for curve in self.distance_curves.values():
 			curve.setData([], [])
 		
+		print("Comparative results cleared")
+	
+	def _clear_param_sweep_results(self):
+		"""Clear parameter sweep results only."""
+		self.param_sweep_results.clear()
+		self.current_param_sweep = None
+		
+		# Remove param sweep plot items
+		for item in self.param_sweep_plot_items:
+			try:
+				self.plane_plot.removeItem(item)
+			except:
+				pass
+			try:
+				self.distance_plot.removeItem(item)
+			except:
+				pass
+		self.param_sweep_plot_items.clear()
+		
+		# Hide legend
+		self.param_legend_text.setVisible(False)
+		
+		print("Parameter sweep results cleared")
+	
+	def _clear_ensemble_results(self):
+		"""Clear ensemble results only."""
+		self.ensemble_results.clear()
+		
 		# Clear ensemble plots
 		self.ensemble_scatter.clear()
 		self.ensemble_line.setData([], [])
 		self.ensemble_distance_curve.setData([], [])
 		
+		print("Ensemble results cleared")
+	
+	def _clear_all_results(self):
+		"""Clear all test results."""
+		self._clear_comparative_results()
+		self._clear_param_sweep_results()
+		self._clear_ensemble_results()
+		self._clear_optimisation_results()
+		
 		if hasattr(self, 'controls_panel'):
 			self.controls_panel.summary_text.setPlainText("No results yet.")
 		
-		print("Results cleared")
+		print("All results cleared")
 	
 	def _update_plots(self):
 		"""Update all plot visualizations."""
@@ -828,10 +951,6 @@ class PredictorTestTab(QtWidgets.QWidget):
 			# Filter out None values
 			filtered_results = [r for r in results if r['point'] is not None]
 			if not filtered_results:
-				# Clear the plots for this predictor
-				self.predictor_scatters[pred_id].clear()
-				self.predictor_lines[pred_id].clear()
-				self.distance_curves[pred_id].clear()
 				continue
 			
 			points_uv = np.array([r['point'] for r in filtered_results])
@@ -875,22 +994,23 @@ class PredictorTestTab(QtWidgets.QWidget):
 			self.ensemble_line.setData(u_coords, v_coords)
 			self.ensemble_distance_curve.setData(distances, iterations)
 	
-	def _update_plots_param_sweep(self, pred_id, param_values):
-		"""Update plots for parameter sweep results."""
+	def _update_plots_param_sweep(self, pred_id, param_values, param_name):
+		"""Update plots for parameter sweep results with color gradient."""
 		base_color = PREDICTOR_CONFIGS[pred_id]['color']
-		
-		# Generate color variations
 		n_values = len(param_values)
+		
+		# Create color gradient using matplotlib
+		cmap = plt.get_cmap('viridis')
+		norm = mcolors.Normalize(vmin=param_values[0], vmax=param_values[-1])
 		
 		for i, param_val in enumerate(param_values):
 			results = self.param_sweep_results[pred_id].get(param_val, [])
 			if not results:
 				continue
 			
-			# Color variation (darker to lighter)
-			alpha_factor = 0.3 + 0.7 * (i / max(1, n_values - 1))
-			r, g, b = base_color
-			color = (int(r * alpha_factor), int(g * alpha_factor), int(b * alpha_factor))
+			# Get color from gradient
+			rgba = cmap(norm(param_val))
+			color = (int(rgba[0]*255), int(rgba[1]*255), int(rgba[2]*255))
 			
 			points_uv = np.array([r['point'] for r in results])
 			iterations = np.array([r['iteration'] for r in results])
@@ -899,7 +1019,7 @@ class PredictorTestTab(QtWidgets.QWidget):
 			u_coords = points_uv[:, 0]
 			v_coords = points_uv[:, 1]
 			
-			# Create temporary scatter and line for this parameter value
+			# Create scatter for this parameter value
 			scatter = pg.ScatterPlotItem(
 				size=6,
 				pen=pg.mkPen(color, width=1),
@@ -907,29 +1027,54 @@ class PredictorTestTab(QtWidgets.QWidget):
 			)
 			scatter.setData(u_coords, v_coords)
 			self.plane_plot.addItem(scatter)
+			self.param_sweep_plot_items.append(scatter)
 			
+			# Create line for this parameter value
 			line = pg.PlotDataItem(
 				pen=pg.mkPen(color, width=1, style=QtCore.Qt.DotLine)
 			)
 			line.setData(u_coords, v_coords)
 			self.plane_plot.addItem(line)
+			self.param_sweep_plot_items.append(line)
 			
 			# Distance curve
 			curve = self.distance_plot.plot(
 				pen=pg.mkPen(color, width=1, style=QtCore.Qt.DotLine)
 			)
 			curve.setData(distances, iterations)
+			self.param_sweep_plot_items.append(curve)
+		
+		# Create legend
+		legend_html = f'<div style="background-color: rgba(0, 0, 0, 150); padding: 8px; border-radius: 4px;">'
+		legend_html += f'<b>{param_name}</b><br>'
+		legend_html += f'<span style="color: {self._rgb_to_hex(cmap(0.0))}">■</span> {param_values[0]:.4g}<br>'
+		legend_html += f'<span style="color: {self._rgb_to_hex(cmap(0.5))}">■</span> {param_values[len(param_values)//2]:.4g}<br>'
+		legend_html += f'<span style="color: {self._rgb_to_hex(cmap(1.0))}">■</span> {param_values[-1]:.4g}'
+		legend_html += '</div>'
+		
+		self.param_legend_text.setHtml(legend_html)
+		
+		# Position legend in top-left corner
+		plane_rect = self.plane_plot.viewRect()
+		if plane_rect is not None:
+			self.param_legend_text.setPos(plane_rect.left() + 0.05, plane_rect.top() - 0.05)
+		
+		self.param_legend_text.setVisible(True)
+	
+	def _rgb_to_hex(self, rgba):
+		"""Convert matplotlib rgba to hex color string."""
+		return f"#{int(rgba[0]*255):02x}{int(rgba[1]*255):02x}{int(rgba[2]*255):02x}"
 	
 	def _update_summary(self):
 		"""Update the results summary text."""
 		if not hasattr(self, 'controls_panel'):
 			return
 		
-		if not self.test_results and len(self.ensemble_results) == 0:
+		if not self.test_results:
 			self.controls_panel.summary_text.setPlainText("No results yet.")
 			return
 		
-		summary = "=== Test Results ===\n\n"
+		summary = "=== Comparative Test Results ===\n\n"
 		
 		for pred_id in sorted(self.test_results.keys()):
 			results = self.test_results[pred_id]
@@ -949,19 +1094,34 @@ class PredictorTestTab(QtWidgets.QWidget):
 			summary += f"  Best:  {min_dist:.4f} m (iter {min_iteration})\n"
 			summary += f"  Total: {len(results)}\n\n"
 		
-		# Add ensemble summary
-		if len(self.ensemble_results) > 0:
-			distances = [r['distance'] for r in self.ensemble_results]
-			final_dist = distances[-1]
-			mean_dist = np.mean(distances)
-			min_dist = np.min(distances)
-			min_iteration = distances.index(min_dist)
-			
-			summary += f"Ensemble Average ({len(self.ensemble_predictors)} predictors):\n"
-			summary += f"  Final: {final_dist:.4f} m\n"
-			summary += f"  Mean:  {mean_dist:.4f} m\n"
-			summary += f"  Best:  {min_dist:.4f} m (iter {min_iteration})\n"
-			summary += f"  Total: {len(self.ensemble_results)}\n\n"
+		self.controls_panel.summary_text.setPlainText(summary)
+	
+	def _update_ensemble_summary(self):
+		"""Update summary for ensemble results."""
+		if not hasattr(self, 'controls_panel'):
+			return
+		
+		if len(self.ensemble_results) == 0:
+			self.controls_panel.summary_text.setPlainText("No ensemble results yet.")
+			return
+		
+		summary = f"=== Ensemble Average ({len(self.ensemble_predictors)} predictors) ===\n\n"
+		
+		distances = [r['distance'] for r in self.ensemble_results]
+		final_dist = distances[-1]
+		mean_dist = np.mean(distances)
+		min_dist = np.min(distances)
+		min_iteration = distances.index(min_dist)
+		
+		summary += "Ensemble Performance:\n"
+		summary += f"  Final: {final_dist:.4f} m\n"
+		summary += f"  Mean:  {mean_dist:.4f} m\n"
+		summary += f"  Best:  {min_dist:.4f} m (iter {min_iteration})\n"
+		summary += f"  Total: {len(self.ensemble_results)}\n\n"
+		
+		summary += "Ensemble Members:\n"
+		for pred_id in sorted(self.ensemble_predictors):
+			summary += f"  - {PREDICTOR_CONFIGS[pred_id]['name']}\n"
 		
 		self.controls_panel.summary_text.setPlainText(summary)
 	
@@ -1006,6 +1166,13 @@ class PredictorTestTab(QtWidgets.QWidget):
 			self.current_ball_marker.clear()
 		if hasattr(self, 'sp_uv'):
 			self.sp_uv.clear()
+
+	def _recorded_visualization(self, state):
+		"""Handle predictor visualization toggle."""
+		visible = (state == QtCore.Qt.Checked)
+		self.recorded_scatter[0].setVisible(visible)
+		self.recorded_line[0].setVisible(visible)
+		self.recorded_curve[0].setVisible(visible)
 	
 	def _save_plots(self):
 		"""Save plots as images."""
@@ -1033,6 +1200,431 @@ class PredictorTestTab(QtWidgets.QWidget):
 		)
 		
 		print(f"Plots saved: {plane_path}, {dist_path}")
+	
+	def _run_parameter_optimisation(self):
+		"""Run automated parameter optimisation with two-stage refinement."""
+		if not hasattr(self, 'controls_panel'):
+			return
+		
+		panel = self.controls_panel.optimize_panel
+		
+		# Get selected predictor
+		pred_id = panel.predictor_combo.currentText()
+		if pred_id == "Select Predictor":
+			QtWidgets.QMessageBox.warning(
+				self, "No Predictor Selected",
+				"Please select a predictor for optimisation."
+			)
+			return
+		
+		# Get parameters to optimize
+		params = PREDICTOR_CONFIGS[pred_id].get('params', {})
+		if not params:
+			QtWidgets.QMessageBox.warning(
+				self, "No Parameters",
+				f"{pred_id} has no tunable parameters."
+			)
+			return
+		
+		# Clear previous results
+		self._clear_optimisation_results()
+		
+		# Get detection data
+		detections = self._get_detection_data()
+		if len(detections) < 3:
+			QtWidgets.QMessageBox.warning(
+				self, "Insufficient Data",
+				f"Need at least 3 detections, found {len(detections)}."
+			)
+			return
+		
+		# Initialize optimisation log
+		self.optimisation_log.clear()
+		self.optimisation_log.append(f"=== Parameter Optimisation: {PREDICTOR_CONFIGS[pred_id]['name']} ===\n")
+		self.optimisation_log.append(f"Starting optimisation with {len(params)} parameters\n\n")
+		
+		# Show progress
+		panel.progress_bar.setVisible(True)
+		panel.log_text.clear()
+		
+		# Stage 1: Coarse search
+		self.optimisation_log.append("STAGE 1: Coarse Search (0.1 increments)\n")
+		self.optimisation_log.append("-" * 50 + "\n")
+		panel.log_text.setPlainText(''.join(self.optimisation_log))
+		QtWidgets.QApplication.processEvents()
+		
+		best_params = self._optimize_stage_1(pred_id, params, detections, panel)
+		
+		if best_params is None:
+			panel.progress_bar.setVisible(False)
+			return
+		
+		# Stage 2: Fine search with edge re-testing
+		self.optimisation_log.append("\n" + "=" * 50 + "\n")
+		self.optimisation_log.append("STAGE 2: Fine Search (0.01 increments)\n")
+		self.optimisation_log.append("-" * 50 + "\n")
+		panel.log_text.setPlainText(''.join(self.optimisation_log))
+		QtWidgets.QApplication.processEvents()
+		
+		refined_params = self._optimize_stage_2(pred_id, params, best_params, detections, panel)
+		
+		if refined_params is None:
+			refined_params = best_params
+		
+		# Store final results
+		self.optimisation_best_params = refined_params
+		
+		# Run final test with optimal parameters and display
+		self.optimisation_log.append("\n" + "=" * 50 + "\n")
+		self.optimisation_log.append("FINAL RESULTS\n")
+		self.optimisation_log.append("-" * 50 + "\n")
+		
+		final_results = self._run_optimisation_test(pred_id, refined_params, detections)
+		
+		if final_results:
+			self.optimisation_log.append(f"\nOptimal Parameters Found:\n")
+			for param_name, param_value in refined_params.items():
+				self.optimisation_log.append(f"  {param_name}: {param_value:.6g}\n")
+			
+			distances = [r['distance'] for r in final_results]
+			conv_iter, conv_dist = self._find_convergence_iteration(distances)
+			
+			self.optimisation_log.append(f"\nPerformance Metrics:\n")
+			self.optimisation_log.append(f"  Convergence: Iteration {conv_iter} (dist: {conv_dist:.4f}m)\n")
+			self.optimisation_log.append(f"  Final Distance: {distances[-1]:.4f}m\n")
+			self.optimisation_log.append(f"  Mean Distance: {np.mean(distances):.4f}m\n")
+			self.optimisation_log.append(f"  Min Distance: {np.min(distances):.4f}m\n")
+			
+			# Visualize the optimal run
+			self._visualize_optimisation_result(pred_id, final_results, refined_params)
+		
+		panel.log_text.setPlainText(''.join(self.optimisation_log))
+		panel.progress_bar.setVisible(False)
+		
+		print("Parameter optimisation complete")
+	
+	def _optimize_stage_1(self, pred_id, params, detections, panel):
+		"""Stage 1: Coarse parameter search."""
+		best_params = {}
+		param_names = list(params.keys())
+		
+		# Total steps estimation
+		total_steps = sum(11 for _ in param_names)  # 11 values per param (0.0 to 1.0 by 0.1)
+		panel.progress_bar.setMaximum(total_steps)
+		current_step = 0
+		
+		for param_idx, param_name in enumerate(param_names):
+			param_info = params[param_name]
+			min_val = param_info['min']
+			max_val = param_info['max']
+			
+			self.optimisation_log.append(f"\nOptimizing {param_name} (range: {min_val:.4g} to {max_val:.4g})\n")
+			panel.log_text.setPlainText(''.join(self.optimisation_log))
+			QtWidgets.QApplication.processEvents()
+			
+			# Coarse search: 0.0 to 1.0 normalized, 0.1 increments
+			best_score = float('inf')
+			best_value = min_val
+			
+			for norm_val in np.linspace(0.0, 1.0, 11):
+				# Denormalize to actual parameter range
+				actual_val = min_val + norm_val * (max_val - min_val)
+				
+				# Build param overrides with current best values
+				test_params = best_params.copy()
+				test_params[param_name] = actual_val
+				param_override = self._create_param_override_from_dict(pred_id, test_params)
+				
+				# Run test
+				results = self._run_optimisation_test(pred_id, param_override, detections)
+				
+				if results:
+					distances = [r['distance'] for r in results]
+					score = self._score_convergence(distances)
+					
+					if score < best_score:
+						best_score = score
+						best_value = actual_val
+				
+				current_step += 1
+				panel.progress_bar.setValue(current_step)
+				QtWidgets.QApplication.processEvents()
+			
+			best_params[param_name] = best_value
+			self.optimisation_log.append(f"  Best {param_name}: {best_value:.6g} (score: {best_score:.4f})\n")
+			panel.log_text.setPlainText(''.join(self.optimisation_log))
+		
+		return best_params
+	
+	def _optimize_stage_2(self, pred_id, params, coarse_params, detections, panel):
+		"""Stage 2: Fine parameter search with edge re-testing."""
+		refined_params = coarse_params.copy()
+		param_names = list(params.keys())
+		
+		# Total steps estimation (21 values per param initially)
+		total_steps = len(param_names) * 21
+		panel.progress_bar.setMaximum(total_steps)
+		current_step = 0
+		
+		max_retries = 3
+		
+		for param_idx, param_name in enumerate(param_names):
+			param_info = params[param_name]
+			min_val = param_info['min']
+			max_val = param_info['max']
+			current_best = coarse_params[param_name]
+			
+			self.optimisation_log.append(f"\nRefining {param_name} (coarse best: {current_best:.6g})\n")
+			panel.log_text.setPlainText(''.join(self.optimisation_log))
+			QtWidgets.QApplication.processEvents()
+			
+			retries = 0
+			converged = False
+			
+			while retries < max_retries and not converged:
+				# Fine search range
+				search_range = 0.1 * (max_val - min_val)
+				search_min = max(min_val, current_best - search_range)
+				search_max = min(max_val, current_best + search_range)
+				
+				if retries > 0:
+					self.optimisation_log.append(f"  Retry {retries}: searching {search_min:.6g} to {search_max:.6g}\n")
+				
+				best_score = float('inf')
+				best_value = current_best
+				at_edge = False
+				
+				# Fine search with 0.01 normalized increments
+				test_values = np.linspace(search_min, search_max, 21)
+				
+				for actual_val in test_values:
+					# Build param overrides
+					test_params = refined_params.copy()
+					test_params[param_name] = actual_val
+					param_override = self._create_param_override_from_dict(pred_id, test_params)
+					
+					# Run test
+					results = self._run_optimisation_test(pred_id, param_override, detections)
+					
+					if results:
+						distances = [r['distance'] for r in results]
+						score = self._score_convergence(distances)
+						
+						if score < best_score:
+							best_score = score
+							best_value = actual_val
+							
+							# Check if at edge
+							at_edge = (np.abs(actual_val - search_min) < 1e-9 or 
+									 np.abs(actual_val - search_max) < 1e-9)
+					
+					current_step += 1
+					panel.progress_bar.setValue(min(current_step, total_steps))
+					QtWidgets.QApplication.processEvents()
+				
+				# Update best value
+				old_best = current_best
+				current_best = best_value
+				refined_params[param_name] = best_value
+				
+				# Check if we need to retry
+				if at_edge and np.abs(current_best - old_best) > 1e-9:
+					retries += 1
+					self.optimisation_log.append(f"  Best at edge: {current_best:.6g}, re-testing...\n")
+					panel.log_text.setPlainText(''.join(self.optimisation_log))
+				else:
+					converged = True
+			
+			self.optimisation_log.append(f"  Refined {param_name}: {current_best:.6g} (score: {best_score:.4f})\n")
+			panel.log_text.setPlainText(''.join(self.optimisation_log))
+		
+		return refined_params
+	
+	def _run_optimisation_test(self, pred_id, param_override, detections):
+		"""Run a single optimisation test and return results."""
+		# Create predictor with overrides
+		predictor = self._create_predictor(pred_id, param_override)
+		
+		# Initialize
+		init_mode_checked = self.controls_panel.chk_init_mode.isChecked()
+		if init_mode_checked:
+			init_obs = [(detections[j][0], detections[j][1]) for j in range(min(3, len(detections)))]
+		else:
+			init_obs = [(detections[0][0], detections[0][1])]
+		
+		predictor.initialize(init_obs)
+		
+		# Run prediction loop
+		results = []
+		for j, (t, p_world, is_meas) in enumerate(detections):
+			if j == 0:
+				continue
+			
+			# Predict
+			dt = t - detections[j-1][0]
+			if hasattr(predictor, 'predict'):
+				predictor.predict(dt)
+			
+			# Get intercept prediction
+			intercept_world = self._predict_intercept(predictor)
+			
+			if intercept_world is not None:
+				intercept_uv = self._world_to_uv(intercept_world)
+				
+				if intercept_uv is not None:
+					distance = np.linalg.norm(intercept_uv - self.true_intercept)
+					results.append({
+						'iteration': j,
+						'point': intercept_uv.copy(),
+						'distance': min(distance, MAX_DISPLAY_DISTANCE)
+					})
+			
+			# Update with measurement
+			if is_meas and hasattr(predictor, 'update_xyz'):
+				predictor.update_xyz(p_world)
+		
+		return results
+	
+	def _score_convergence(self, distances):
+		"""
+		Score based on convergence speed and accuracy.
+		Lower score is better.
+		"""
+		if not distances:
+			return float('inf')
+		
+		conv_iter, conv_dist = self._find_convergence_iteration(distances)
+		
+		if conv_iter == -1:
+			# No convergence - use total cumulative error
+			return sum(distances)
+		else:
+			# Converged - reward early convergence
+			# Score = convergence_iteration + remaining_error
+			remaining_error = sum(distances[conv_iter:])
+			return conv_iter + remaining_error
+	
+	def _find_convergence_iteration(self, distances, threshold_1=0.05, threshold_2=0.1):
+		"""
+		Find the first iteration where distance drops below threshold and stays below.
+		Returns (iteration, distance_at_convergence).
+		"""
+		# Try stricter threshold first (50mm)
+		for i in range(len(distances)):
+			if distances[i] < threshold_1:
+				# Check if it stays below threshold
+				if all(d < threshold_1 for d in distances[i:]):
+					return i, distances[i]
+		
+		# Try relaxed threshold (100mm)
+		for i in range(len(distances)):
+			if distances[i] < threshold_2:
+				if all(d < threshold_2 for d in distances[i:]):
+					return i, distances[i]
+		
+		# No convergence found
+		return -1, float('inf')
+	
+	def _create_param_override_from_dict(self, pred_id, param_dict):
+		"""Create parameter override from dictionary of parameter values."""
+		params = DEFAULT_PARAMS.copy()
+		
+		for param_name, param_value in param_dict.items():
+			# Handle R_xyz components
+			if param_name.startswith('R_xyz_'):
+				idx = int(param_name.split('_')[-1])
+				R_xyz = list(params['R_xyz'])
+				R_xyz[idx] = param_value
+				params['R_xyz'] = tuple(R_xyz)
+			else:
+				params[param_name] = param_value
+		
+		return params
+	
+	def _visualize_optimisation_result(self, pred_id, results, best_params):
+		"""Visualize the optimal parameter test results."""
+		if not results:
+			return
+		
+		# Store as optimisation results
+		self.optimisation_results[pred_id] = results
+		
+		# Clear previous comparative/sweep results to show optimisation clearly
+		for scatter in self.predictor_scatters.values():
+			scatter.clear()
+		for line in self.predictor_lines.values():
+			line.setData([], [])
+		for curve in self.distance_curves.values():
+			curve.setData([], [])
+		
+		# Visualize the optimal result with the predictor's color
+		points_uv = np.array([r['point'] for r in results])
+		iterations = np.array([r['iteration'] for r in results])
+		distances = np.array([r['distance'] for r in results])
+		
+		u_coords = points_uv[:, 0]
+		v_coords = points_uv[:, 1]
+		
+		# Fading alpha
+		alphas = np.linspace(0.3, 1.0, len(points_uv))
+		
+		# Use predictor's color
+		color = PREDICTOR_CONFIGS[pred_id]['color']
+		
+		self.predictor_scatters[pred_id].setData(
+			u_coords, v_coords,
+			brush=[pg.mkBrush(*color, int(a * 255)) for a in alphas]
+		)
+		
+		self.predictor_lines[pred_id].setData(u_coords, v_coords)
+		self.distance_curves[pred_id].setData(distances, iterations)
+		
+		# Update summary
+		self._update_optimisation_summary(pred_id, results, best_params)
+	
+	def _update_optimisation_summary(self, pred_id, results, best_params):
+		"""Update summary with optimisation results."""
+		if not hasattr(self, 'controls_panel'):
+			return
+		
+		distances = [r['distance'] for r in results]
+		conv_iter, conv_dist = self._find_convergence_iteration(distances)
+		
+		summary = f"=== Optimized: {PREDICTOR_CONFIGS[pred_id]['name']} ===\n\n"
+		
+		summary += "Optimal Parameters:\n"
+		for param_name, param_value in best_params.items():
+			summary += f"  {param_name}: {param_value:.6g}\n"
+		
+		summary += f"\nPerformance:\n"
+		if conv_iter != -1:
+			summary += f"  Converged: Iteration {conv_iter} ({conv_dist:.4f}m)\n"
+		else:
+			summary += f"  Converged: No\n"
+		summary += f"  Final: {distances[-1]:.4f}m\n"
+		summary += f"  Mean:  {np.mean(distances):.4f}m\n"
+		summary += f"  Min:   {np.min(distances):.4f}m\n"
+		
+		self.controls_panel.summary_text.setPlainText(summary)
+	
+	def _clear_optimisation_results(self):
+		"""Clear parameter optimisation results."""
+		self.optimisation_results.clear()
+		self.optimisation_best_params.clear()
+		self.optimisation_log.clear()
+		
+		# Clear visualization
+		for scatter in self.predictor_scatters.values():
+			scatter.clear()
+		for line in self.predictor_lines.values():
+			line.setData([], [])
+		for curve in self.distance_curves.values():
+			curve.setData([], [])
+		
+		if hasattr(self, 'controls_panel') and hasattr(self.controls_panel, 'optimize_panel'):
+			self.controls_panel.optimize_panel.log_text.clear()
+		
+		print("Optimisation results cleared")
 
 
 class PredictorControlsPanel(QtWidgets.QWidget):
@@ -1048,45 +1640,19 @@ class PredictorControlsPanel(QtWidgets.QWidget):
 		layout = QtWidgets.QVBoxLayout(self)
 		layout.setContentsMargins(0, 0, 0, 0)
 		layout.setSpacing(8)
-		
-		# Predictor selection
-		selection_group = QtWidgets.QGroupBox("Predictor Selection")
-		selection_layout = QtWidgets.QVBoxLayout(selection_group)
-		selection_layout.setSpacing(4)
-		
-		for pred_id, config in PREDICTOR_CONFIGS.items():
-			h_layout = QtWidgets.QHBoxLayout()
-			
-			# Enable checkbox
-			enable_chk = QtWidgets.QCheckBox(config['name'])
-			enable_chk.setChecked(config['enabled'])
-			enable_chk.stateChanged.connect(lambda state, pid=pred_id: self.test_tab._on_predictor_toggled(pid, state))
-			h_layout.addWidget(enable_chk)
-			
-			h_layout.addStretch()
-			
-			# Visualize checkbox
-			viz_chk = QtWidgets.QCheckBox("Show")
-			viz_chk.setChecked(True)
-			viz_chk.stateChanged.connect(lambda state, pid=pred_id: self.test_tab._on_viz_toggled(pid, state))
-			h_layout.addWidget(viz_chk)
-			
-			# Color indicator
-			color_label = QtWidgets.QLabel()
-			color_label.setFixedSize(20, 20)
-			r, g, b = config['color']
-			color_label.setStyleSheet(f"background-color: rgb({r},{g},{b}); border: 1px solid #555;")
-			h_layout.addWidget(color_label)
-			
-			selection_layout.addLayout(h_layout)
-		
-		layout.addWidget(selection_group)
-		
-		# Test Controls Card (collapsible)
-		self.test_controls_card = CollapsibleCard("Test Controls", start_collapsed=True)
-		test_controls_layout = QtWidgets.QVBoxLayout()
-		test_controls_layout.setSpacing(6)
-		
+
+		# Show ball
+		self.chk_show_ball = QtWidgets.QCheckBox("Show Ball")
+		self.chk_show_ball.setChecked(True)
+		layout.addWidget(self.chk_show_ball)
+		self.chk_show_ball.stateChanged.connect(self._on_show_ball_toggled)
+
+		# Show recorded detections
+		self.chk_show_recorded = QtWidgets.QCheckBox("Show Recorded Intercepts")
+		self.chk_show_recorded.setChecked(True)
+		layout.addWidget(self.chk_show_recorded)
+		self.chk_show_recorded.stateChanged.connect(self._on_show_recorded_toggled)
+
 		# Initialization mode checkbox
 		self.chk_init_mode = QtWidgets.QCheckBox("Initialize from first detection")
 		self.chk_init_mode.setChecked(True)
@@ -1094,13 +1660,7 @@ class PredictorControlsPanel(QtWidgets.QWidget):
 			"When checked: Initialize predictors with first 3 detections\n"
 			"When unchecked: Initialize when state transitions to TRACKING (matches real implementation)"
 		)
-		test_controls_layout.addWidget(self.chk_init_mode)
-
-		# Show ball
-		self.chk_show_ball = QtWidgets.QCheckBox("Show Ball")
-		self.chk_show_ball.setChecked(True)
-		test_controls_layout.addWidget(self.chk_show_ball)
-		self.chk_show_ball.stateChanged.connect(self._on_show_ball_toggled)
+		layout.addWidget(self.chk_init_mode)
 		
 		# True intercept display
 		intercept_box = QtWidgets.QHBoxLayout()
@@ -1112,46 +1672,139 @@ class PredictorControlsPanel(QtWidgets.QWidget):
 		self.intercept_display.setWordWrap(True)
 		self.intercept_display.setStyleSheet("padding: 5px; background: #2a2a2a; border-radius: 3px;")
 		intercept_box.addWidget(self.intercept_display)
-		test_controls_layout.addLayout(intercept_box)
+		layout.addLayout(intercept_box)
 
-		# Run button
-		self.run_btn = QtWidgets.QPushButton("Run Test")
-		self.run_btn.setStyleSheet("padding: 10px; font-weight: bold;")
-		self.run_btn.clicked.connect(self.test_tab._run_test)
-		test_controls_layout.addWidget(self.run_btn)
+
+
 		
-		# Progress bar
-		self.progress_bar = QtWidgets.QProgressBar()
-		self.progress_bar.setVisible(False)
-		test_controls_layout.addWidget(self.progress_bar)
-		
-		# Clear button
-		clear_btn = QtWidgets.QPushButton("Clear Results")
-		clear_btn.clicked.connect(self.test_tab._clear_results)
-		test_controls_layout.addWidget(clear_btn)
-		
-		test_layout = self.test_controls_card.content_layout()
-		test_layout.addLayout(test_controls_layout)
-		layout.addWidget(self.test_controls_card)
+		# Test Controls Card (collapsible)
+		if 1: 
+			self.test_controls_card = CollapsibleCard("Comparative Analysis", start_collapsed=True)
+			test_controls_layout = QtWidgets.QVBoxLayout()
+			test_controls_layout.setSpacing(6)
+
+			# Predictor selection
+			selection_group = QtWidgets.QGroupBox("Predictor Selection")
+			selection_layout = QtWidgets.QVBoxLayout(selection_group)
+			selection_layout.setSpacing(4)
+			
+			for pred_id, config in PREDICTOR_CONFIGS.items():
+				h_layout = QtWidgets.QHBoxLayout()
+				
+				# Enable checkbox
+				enable_chk = QtWidgets.QCheckBox(config['name'])
+				enable_chk.setChecked(config['enabled'])
+				enable_chk.stateChanged.connect(lambda state, pid=pred_id: self.test_tab._on_predictor_toggled(pid, state))
+				h_layout.addWidget(enable_chk)
+				
+				h_layout.addStretch()
+				
+				# Visualize checkbox
+				viz_chk = QtWidgets.QCheckBox("Show")
+				viz_chk.setChecked(True)
+				viz_chk.stateChanged.connect(lambda state, pid=pred_id: self.test_tab._on_viz_toggled(pid, state))
+				h_layout.addWidget(viz_chk)
+				
+				# Color indicator
+				color_label = QtWidgets.QLabel()
+				color_label.setFixedSize(20, 20)
+				r, g, b = config['color']
+				color_label.setStyleSheet(f"background-color: rgb({r},{g},{b}); border: 1px solid #555;")
+				h_layout.addWidget(color_label)
+				
+				selection_layout.addLayout(h_layout)
+			
+			test_controls_layout.addWidget(selection_group)
+
+			# Run button
+			self.comp_run_btn = QtWidgets.QPushButton("Run Comparative Test")
+			self.comp_run_btn.setStyleSheet("padding: 10px; font-weight: bold;")
+			self.comp_run_btn.clicked.connect(self.test_tab._run_comparative_test)
+			test_controls_layout.addWidget(self.comp_run_btn)
+			
+			# Progress bar
+			self.progress_bar = QtWidgets.QProgressBar()
+			self.progress_bar.setVisible(False)
+			test_controls_layout.addWidget(self.progress_bar)
+			
+			# Clear button
+			clear_btn = QtWidgets.QPushButton("Clear Comparative Results")
+			clear_btn.clicked.connect(self.test_tab._clear_comparative_results)
+			test_controls_layout.addWidget(clear_btn)
+			
+			test_layout = self.test_controls_card.content_layout()
+			test_layout.addLayout(test_controls_layout)
+			layout.addWidget(self.test_controls_card)
 		
 		# Parameter Testing Card (collapsible)
-		self.param_test_card = CollapsibleCard("Parameter Sweep Testing", start_collapsed=True)
-		self.param_test_panel = ParameterTestPanel(self.test_tab)
-		param_layout = QtWidgets.QVBoxLayout()
-		param_layout.addWidget(self.param_test_panel)
-		pt_layout = self.param_test_card.content_layout()
-		pt_layout.addLayout(param_layout)
-		layout.addWidget(self.param_test_card)
+		if 1:
+			self.param_test_card = CollapsibleCard("Parameter Sweep Testing", start_collapsed=True)
+			self.param_test_panel = ParameterTestPanel(self.test_tab)
+			param_layout = QtWidgets.QVBoxLayout()
+			param_layout.addWidget(self.param_test_panel)
+			pt_layout = self.param_test_card.content_layout()
+			pt_layout.addLayout(param_layout)
+
+			# Run button
+			self.param_run_btn = QtWidgets.QPushButton("Run Parameter Sweep")
+			self.param_run_btn.setStyleSheet("padding: 10px; font-weight: bold;")
+			self.param_run_btn.clicked.connect(self.test_tab._run_parameter_sweep)
+			pt_layout.addWidget(self.param_run_btn)
+			
+			# Clear button
+			clear_btn = QtWidgets.QPushButton("Clear Parameter Sweep")
+			clear_btn.clicked.connect(self.test_tab._clear_param_sweep_results)
+			pt_layout.addWidget(clear_btn)
+
+			layout.addWidget(self.param_test_card)
+
+		if 1:	
+			# Ensemble Averaging Card (collapsible)
+			self.ensemble_card = CollapsibleCard("Ensemble Averaging", start_collapsed=True)
+			self.ensemble_panel = EnsemblePanel(self.test_tab)
+			ensemble_layout = QtWidgets.QVBoxLayout()
+			ensemble_layout.addWidget(self.ensemble_panel)
+			e_layout = self.ensemble_card.content_layout()
+			e_layout.addLayout(ensemble_layout)
+
+			# Run button
+			self.ensemble_run_btn = QtWidgets.QPushButton("Run Ensemble Test")
+			self.ensemble_run_btn.setStyleSheet("padding: 10px; font-weight: bold;")
+			self.ensemble_run_btn.clicked.connect(self.test_tab._run_ensemble_test)
+			e_layout.addWidget(self.ensemble_run_btn)
+			
+			# Clear button
+			clear_btn = QtWidgets.QPushButton("Clear Ensemble Results")
+			clear_btn.clicked.connect(self.test_tab._clear_ensemble_results)
+			e_layout.addWidget(clear_btn)
+			
+			layout.addWidget(self.ensemble_card)
 		
-		# Ensemble Averaging Card (collapsible)
-		self.ensemble_card = CollapsibleCard("Ensemble Averaging", start_collapsed=True)
-		self.ensemble_panel = EnsemblePanel(self.test_tab)
-		ensemble_layout = QtWidgets.QVBoxLayout()
-		ensemble_layout.addWidget(self.ensemble_panel)
-		e_layout = self.ensemble_card.content_layout()
-		e_layout.addLayout(ensemble_layout)
-		layout.addWidget(self.ensemble_card)
-		
+		if 1:
+			# Parameter Optimisation Card (collapsible)
+			self.optimize_card = CollapsibleCard("Automated Parameter Optimisation", start_collapsed=True)
+			self.optimize_panel = OptimisationPanel(self.test_tab)
+			optimize_layout = QtWidgets.QVBoxLayout()
+			optimize_layout.addWidget(self.optimize_panel)
+			o_layout = self.optimize_card.content_layout()
+			o_layout.addLayout(optimize_layout)
+
+			# Run button
+			self.optimize_run_btn = QtWidgets.QPushButton("Run Optimisation")
+			self.optimize_run_btn.setStyleSheet(
+				"padding: 10px; font-weight: bold; background-color: #2a5a2a;"
+			)
+			self.optimize_run_btn.clicked.connect(self.test_tab._run_parameter_optimisation)
+			o_layout.addWidget(self.optimize_run_btn)
+			
+			# Clear button
+			clear_btn = QtWidgets.QPushButton("Clear Optimisation")
+			clear_btn.clicked.connect(self.test_tab._clear_optimisation_results)
+			o_layout.addWidget(clear_btn)
+			
+			layout.addWidget(self.optimize_card)
+
+			
 		# Results summary
 		summary_group = QtWidgets.QGroupBox("Results Summary")
 		summary_layout = QtWidgets.QVBoxLayout(summary_group)
@@ -1163,6 +1816,12 @@ class PredictorControlsPanel(QtWidgets.QWidget):
 		summary_layout.addWidget(self.summary_text)
 		
 		layout.addWidget(summary_group)
+		
+		# Clear All button
+		clear_all_btn = QtWidgets.QPushButton("Clear All Results")
+		clear_all_btn.setStyleSheet("padding: 8px; background-color: #8B0000;")
+		clear_all_btn.clicked.connect(self.test_tab._clear_all_results)
+		layout.addWidget(clear_all_btn)
 		
 		# Save button
 		save_btn = QtWidgets.QPushButton("Save Plots")
@@ -1178,6 +1837,9 @@ class PredictorControlsPanel(QtWidgets.QWidget):
 			self.test_tab._draw_current_ball()
 		else:
 			self.test_tab._clear_ball_visualization()
+
+	def _on_show_recorded_toggled(self, state):
+		self.test_tab._recorded_visualization(state)
 
 
 class ParameterTestPanel(QtWidgets.QWidget):
@@ -1245,7 +1907,8 @@ class ParameterTestPanel(QtWidgets.QWidget):
 		help_text = QtWidgets.QLabel(
 			"Select a predictor and parameter to test.\n"
 			"The test will run with values linearly spaced\n"
-			"between min and max for the specified number of steps."
+			"between min and max. Results shown with color\n"
+			"gradient (legend in plot corner)."
 		)
 		help_text.setWordWrap(True)
 		help_text.setStyleSheet("color: #888; font-size: 9px; padding: 5px;")
@@ -1280,22 +1943,28 @@ class EnsemblePanel(QtWidgets.QWidget):
 		layout = QtWidgets.QVBoxLayout(self)
 		layout.setContentsMargins(5, 5, 5, 5)
 		layout.setSpacing(6)
-
-		regr_box = QtWidgets.QHBoxLayout()
-		ekf_box = QtWidgets.QHBoxLayout()
+		
+		# Instructions
+		info_label = QtWidgets.QLabel(
+			"Select predictors to average together.\n"
+			"Results will be shown in white on the plots."
+		)
+		info_label.setWordWrap(True)
+		info_label.setStyleSheet("color: #888; font-size: 9px; padding: 5px;")
+		layout.addWidget(info_label)
 		
 		# Checkboxes for each predictor
 		self.checkboxes = {}
-		for i, (pred_id, config) in enumerate(PREDICTOR_CONFIGS.items()):
-			chk = QtWidgets.QCheckBox(pred_id)
+		for pred_id, config in PREDICTOR_CONFIGS.items():
+			chk = QtWidgets.QCheckBox(config['name'])
 			chk.stateChanged.connect(lambda state, pid=pred_id: self._on_ensemble_toggled(pid, state))
-			if i == 0 or i == 4:
-				regr_box.addWidget(chk)
-			else:
-				ekf_box.addWidget(chk)
+			layout.addWidget(chk)
 			self.checkboxes[pred_id] = chk
-		layout.addLayout(regr_box)
-		layout.addLayout(ekf_box)
+		
+		# Progress bar
+		self.progress_bar = QtWidgets.QProgressBar()
+		self.progress_bar.setVisible(False)
+		layout.addWidget(self.progress_bar)
 	
 	def _on_ensemble_toggled(self, pred_id, state):
 		"""Handle ensemble predictor toggle."""
@@ -1343,3 +2012,67 @@ def integrate_predictor_test_with_wizard(wizard):
 		wizard.scrub.valueChanged.connect(update_on_scrub)
 	
 	print("Predictor test tab integrated")
+
+class OptimisationPanel(QtWidgets.QWidget):
+	"""Panel for automated parameter optimisation."""
+	
+	def __init__(self, test_tab, parent=None):
+		super().__init__(parent)
+		self.test_tab = test_tab
+		self._init_ui()
+	
+	def _init_ui(self):
+		"""Initialize UI."""
+		layout = QtWidgets.QVBoxLayout(self)
+		layout.setContentsMargins(5, 5, 5, 5)
+		layout.setSpacing(6)
+		
+		# Predictor selection
+		pred_layout = QtWidgets.QHBoxLayout()
+		pred_layout.addWidget(QtWidgets.QLabel("Predictor:"))
+		
+		self.predictor_combo = QtWidgets.QComboBox()
+		self.predictor_combo.addItem("Select Predictor")
+		for pred_id, config in PREDICTOR_CONFIGS.items():
+			if config.get('params'):  # Only show predictors with params
+				self.predictor_combo.addItem(pred_id)
+		pred_layout.addWidget(self.predictor_combo)
+		layout.addLayout(pred_layout)
+		
+		# Instructions
+		info_label = QtWidgets.QLabel(
+			"Automated 2-stage optimisation:\n"
+			"• Stage 1: Coarse search (0.1 increments)\n"
+			"• Stage 2: Fine search (0.01 increments)\n"
+			"\n"
+			"Optimizes all parameters sequentially.\n"
+			"Scoring based on convergence speed (<50mm).\n"
+			"\n"
+			"This may take 30-60 seconds depending on\n"
+			"the number of parameters."
+		)
+		info_label.setWordWrap(True)
+		info_label.setStyleSheet(
+			"color: #888; font-size: 9px; padding: 8px; "
+			"background: #2a2a2a; border-radius: 3px;"
+		)
+		layout.addWidget(info_label)
+		
+		# Progress bar
+		self.progress_bar = QtWidgets.QProgressBar()
+		self.progress_bar.setVisible(False)
+		layout.addWidget(self.progress_bar)
+		
+		# Log text area
+		log_label = QtWidgets.QLabel("Optimisation Log:")
+		log_label.setStyleSheet("font-weight: bold; margin-top: 10px;")
+		layout.addWidget(log_label)
+		
+		self.log_text = QtWidgets.QTextEdit()
+		self.log_text.setReadOnly(True)
+		self.log_text.setMaximumHeight(200)
+		self.log_text.setStyleSheet(
+			"font-family: monospace; font-size: 9px; "
+			"background: #1a1a1a; padding: 5px;"
+		)
+		layout.addWidget(self.log_text)

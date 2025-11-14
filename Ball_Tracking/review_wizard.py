@@ -722,7 +722,7 @@ class ReviewWizard(QtWidgets.QWidget):
 		dirs.sort(key=_ctime, reverse=True)
 
 		for d in dirs:
-			if d.name.lower().startswith("session"):
+			if d.name.lower().startswith("parameter"):
 				return d
 
 		return None
