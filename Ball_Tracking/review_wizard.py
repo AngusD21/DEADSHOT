@@ -409,7 +409,9 @@ class ReviewWizard(QtWidgets.QWidget):
 		ctrl = QtWidgets.QHBoxLayout(); ctrl.setContentsMargins(0,0,0,0); ctrl.setSpacing(8)
 		self.btn_play = QtWidgets.QPushButton("Play"); self.btn_play.setCheckable(True)
 		self.lbl_time = QtWidgets.QLabel("00:00 / 00:00"); self.lbl_time.setMinimumWidth(120)
+		self.btn_restart = QtWidgets.QPushButton("Restart"); self.btn_restart.setCheckable(True)
 		ctrl.addWidget(self.btn_play)
+		ctrl.addWidget(self.btn_restart)
 		ctrl.addStretch(1)
 		ctrl.addWidget(self.lbl_time)
 		left.addLayout(ctrl)
@@ -516,6 +518,7 @@ class ReviewWizard(QtWidgets.QWidget):
 		self.btn_load.clicked.connect(self._on_load)
 
 		self.btn_play.toggled.connect(self._on_play_toggled)
+		self.btn_restart.toggled.connect(self._on_restart)
 		self.scrub.valueChanged.connect(self._on_scrub)
 
 		# repaint on toggles
@@ -647,7 +650,7 @@ class ReviewWizard(QtWidgets.QWidget):
 			print(f"[Review] NPZ open failed: {e}")
 			return None
 
-		# Normalize to (N,H,W) uint16
+		# Normalise to (N,H,W) uint16
 		if arr.ndim == 2:
 			arr = arr[None, ...]
 		if arr.ndim != 3:
@@ -678,11 +681,12 @@ class ReviewWizard(QtWidgets.QWidget):
 			total = int(self.data.depth_frames.shape[0])
 		for i in range(total):
 			m = self._meta_at(i) or {}
+			sent_intercept = (m.get("sent_intercept"))
 			# EKF “prediction present”
 			has_pred = (m.get("ekf_pred") is not None)
 			# “actual detection present”
 			has_det  = (m.get("meas_px") is not None)
-			flags.append((bool(has_pred), bool(has_det)))
+			flags.append((bool(has_pred), bool(has_det), sent_intercept))
 
 		if hasattr(self, "timeline") and self.timeline is not None:
 			self.timeline.set_flags(flags)
@@ -740,6 +744,18 @@ class ReviewWizard(QtWidgets.QWidget):
 		else:
 			self.btn_play.setText("Play")
 			self.timer.stop()
+
+	def _on_restart(self):
+		idx = 1
+		self.cur_idx = idx
+		self.render_current()
+
+		self.scrub.blockSignals(True); self.scrub.setValue(idx); self.scrub.blockSignals(False)
+		total = self.data.depth_frames.shape[0]
+		self._update_time_label(idx, total)
+
+		if self.btn_play.isChecked():
+			self.btn_play.toggle()
 
 	def _on_accum_balls_toggled(self, checked: bool):
 		self.accumulate_balls = bool(checked)

@@ -102,6 +102,7 @@ class TimelineBar(QtWidgets.QWidget):
 		self.COL_IDLE = QtGui.QColor(80, 80, 85)      # “current colour when nothing”
 		self.COL_PRED = QtGui.QColor(30, 70, 150)     # dark blue
 		self.COL_DET  = QtGui.QColor(100, 180, 255)   # light blue
+		self.COL_SENT = QtGui.QColor(255, 215, 0)      # gold
 		self.COL_CURSOR = QtGui.QColor(255, 255, 255)
 
 	def set_flags(self, flags):
@@ -121,7 +122,7 @@ class TimelineBar(QtWidgets.QWidget):
 		xf = w / float(N)
 
 		# draw per-frame columns
-		for i, (has_pred, has_det) in enumerate(self._flags):
+		for i, (has_pred, has_det, was_sent) in enumerate(self._flags):
 			x0 = int(i * xf)
 			x1 = int((i+1) * xf)
 			if x1 <= x0: x1 = x0 + 1
@@ -137,6 +138,9 @@ class TimelineBar(QtWidgets.QWidget):
 			# light blue overlay for actual detection
 			if has_det:
 				p.fillRect(rect, self.COL_DET)
+			
+			if was_sent:
+				p.fillRect(rect, self.COL_SENT)
 
 		# cursor at current index
 		if self._flags:

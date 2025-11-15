@@ -43,24 +43,23 @@ MIN_UPWARD_VELOCITY = 0.1  # m/s minimum upward velocity
 MAX_DETECTION_DISTANCE_MM = 100  # Maximum distance between consecutive detections
 RADIUS_CONSISTENCY_THRESHOLD = 0.2  # 20% variation allowed in radius between frames
 
-# EKF tuning
-EKF_DT = 1/90.0
-Q_POS       = 1e-4
+# # EKF tuning
+# EKF_DT = 1/90.0
+# Q_POS       = 1e-4
 
-# If no-drag undershoots:
-Q_VEL = 5e-2   # Increase - let velocity adapt faster
-# If predictions are jittery:
-Q_VEL = 1e-2   # Decrease - smoother predictions
-R_XYZ       = (3e-4, 3e-4, 3e-3) 
-#If filter is too slow to respond:
-R_XYZ = (1e-4, 1e-4, 5e-4)  # Trust measurements more
-#If filter is too jittery:
-# R_XYZ = (5e-4, 5e-4, 2e-3)  # Trust measurements less
+# # If no-drag undershoots:
+# Q_VEL = 5e-2   # Increase - let velocity adapt faster
+# # If predictions are jittery:
+# Q_VEL = 1e-2   # Decrease - smoother predictions
+# R_XYZ       = (3e-4, 3e-4, 3e-3) 
+# #If filter is too slow to respond:
+# R_XYZ = (1e-4, 1e-4, 5e-4)  # Trust measurements more
+# #If filter is too jittery:
+# # R_XYZ = (5e-4, 5e-4, 2e-3)  # Trust measurements less
 
-GATE_ALPHA  = None 
+# GATE_ALPHA  = None 
 
-
-# IPC rate limit - OPTIMIZED FOR SPARSE UPDATES
+# IPC rate limit - OPtimisED FOR SPARSE UPDATES
 IPC_MIN_PERIOD_S = 0.05  # 20Hz max during descent (was 30Hz always)
 DESCENT_SEND_INTERVAL_S = 0.1  # Send every 100ms during descent for smooth tracking
 POSTBUFFER_SEC = 0.5
@@ -75,6 +74,15 @@ PLAY_W = "Assets/PLAY_W.png"
 ARM_W = "Assets/ARM_W.png"
 GANTRY_W = "Assets/GANTRY_W.png"
 WIZARD_W = "Assets/WIZARD_W.png"
+
+_PREDICTOR_CONFIGS = {}
+_PRED_KEY_MAP = {
+    "lsq": "LSQ",
+    "polyfit": "PolyFit",
+    "kf_nodrag": "KF",
+    "kf_linear": "KF",
+    "ekf_quadratic": "EKF",
+}
 
 # ============================================================
 
@@ -159,7 +167,7 @@ class CameraWorker(QtCore.QThread):
 		self._last_hw_tx = 0.0
 		self._hw_min_period = 1.0 / 60.0  # 60Hz max send rate
 		self._last_hw_cmd = None
-		self._hw_initialized = False
+		self._hw_initialised = False
 		
 		# Try to connect to Arduino if send_to_arduino is enabled
 		if self.send_to_arduino:
@@ -183,9 +191,10 @@ class CameraWorker(QtCore.QThread):
 		self.tracker = None
 		self.tracker_observations = deque(maxlen=32)
 		self.validated_detection = False
-		self.tracker_initialized = False
+		self.tracker_initialised = False
 		self.ball_centers_px = []
 		self.trajectory_points = [] 
+		self.intercepts = deque(maxlen=32)
 		self.ball_depth_mm = 0.0
 		self.calib_radius_px = None
 		self.calib_depth_mm = None
@@ -200,6 +209,12 @@ class CameraWorker(QtCore.QThread):
 		self.PENDING_TIMEOUT_S = 1.0      # if not validated within 1.0 s, reset
 		self.LOSE_AFTER_MISSES = 30        # misses to drop TRACKING
 		self.PENDING_MISS_LIMIT = 4       # misses to drop PENDING
+
+		self.INTERCEPT_CONV_WINDOW = 5          # last N intercepts
+		self.INTERCEPT_CONV_THRESH_MM = 10.0    # max spread (mm) to treat as converged
+
+		# Load configs once at import
+		_load_predictor_configs()
 
 		# Adaptive search region parameters
 		self.search_radius_base = 30      # Initial tight search radius (px)
@@ -294,9 +309,24 @@ class CameraWorker(QtCore.QThread):
 		
 		if port_in is not None and baud_in is not None:
 			self.hw = Gantry(port=port_in, baud=baud_in)
+			self.hw_port, self.hw_baud = port_in, baud_in  # keep fields in sync
 		else:
 			self.hw = Gantry(port=self.hw_port, baud=self.hw_baud)
-		self._hw_initialized = False
+
+		# Do a one-time init batch (mirrors Gantry Wizard)
+		if not getattr(self, "_hw_initialized", False):
+			for line in [
+				f"P,MAX_V,{1200:.1f}",
+				f"P,MAX_A,{8000:.1f}",
+				f"P,MAX_X,{getattr(self.plane, 'length_m', 0.6)*1000:.1f}",
+				f"P,MAX_Y,{getattr(self.plane, 'width_m',  0.7)*1000:.1f}",
+				"P,ASSUME_C,1",
+				f"P,SOFT_M,{30.0:.1f}",
+				"P,ASSUME_C,1",
+			]:
+				self._hw_send(line, force=True)
+				time.sleep(0.1)
+			self._hw_initialized = True
 		print(f"[HW] Connected to Arduino: {self.hw_port} @ {self.hw_baud}")
 	
 	def _disconnect_arduino(self):
@@ -328,7 +358,8 @@ class CameraWorker(QtCore.QThread):
 
 		finally:
 			self.hw = None
-			self._hw_initialized = False
+			self.send_to_arduino = False  # Reset flag so reconnection works
+			self._hw_initialized = False   # Reset initialization state
 			print("[HW] Disconnected from Arduino (port released)")
 
 	def _poll_arduino(self):
@@ -342,26 +373,22 @@ class CameraWorker(QtCore.QThread):
 			self._tx_since += 1  # Count TX for rate
 
 		# 2) Drain RX queue without blocking
+		if self.send_to_arduino and self.hw and (now - self._last_q_ts) >= 0.10:
+			self._hw_send("Q", force=True)
+			self._last_q_ts = now
+			self._tx_since += 1
+
+		# Light-touch read; does not block the UI
 		try:
-			q = getattr(self.hw, "rx_q", None)
-			if q is not None:
-				import queue
-				while True:
-					line = q.get_nowait()   # raises queue.Empty when done
+			if self.hw:
+				got = self.hw.query()   # sends Q ≤2Hz internally and peeks one line
+				if got is not None:
 					self._rx_since += 1
-
-					if isinstance(line, (bytes, bytearray)):
-						line = line.decode("utf-8", "ignore")
-					line = str(line).strip()
-
-					# Optional: parse a common status line to compute latency
-					if line.startswith("POS,") and self._last_q_ts:
+					# If your firmware replies "POS,...", keep your latency calc
+					if self._last_q_ts:
 						self._last_q_latency_ms = int((time.time() - self._last_q_ts) * 1000)
-
-					# TODO: handle other replies here if you like
-
 		except Exception:
-			pass  # swallow queue.Empty and any benign decoder glitches
+			pass
 
 		# 3) Update per-second I/O rates and UI label
 		if (now - self._io_rate_ts) >= 1.0:
@@ -445,6 +472,21 @@ class CameraWorker(QtCore.QThread):
 		# Don't send if already intercepted
 		if self.intercept_detected:
 			return False
+		
+		if len(self.intercepts) < self.INTERCEPT_CONV_WINDOW:
+			return
+
+		recent = list(self.intercepts)[-self.INTERCEPT_CONV_WINDOW:]
+		xs = np.array([r[0] for r in recent], dtype=float)
+		ys = np.array([r[1] for r in recent], dtype=float)
+
+		dx = xs.max() - xs.min()
+		dy = ys.max() - ys.min()
+		spread = math.hypot(dx, dy)
+
+		if spread <= self.INTERCEPT_CONV_THRESH_MM:
+			self.event.emit(f"Intercept converged (spread {spread:.1f}mm)")
+			return True
 		
 		# Send at climax or descent
 		if self.det_state not in ["DESCENDING", "CLIMAX"]:
@@ -744,8 +786,8 @@ class CameraWorker(QtCore.QThread):
 					"meas_depth": None,
 					"intercept_t": None,
 					"intercept_xyz": None,
+					"sent_intercept": False,
 					"tracker_state": None,
-					"dt": EKF_DT,
 					"ekf_pred": None,
 					"ekf_state": None,
 					"trajectory_px": None,
@@ -795,6 +837,7 @@ class CameraWorker(QtCore.QThread):
 							self.pos_hist.clear()
 							self.v_hist.clear()
 							self.trajectory_points = []
+							self.intercepts.clear()
 							self.pos_hist.append((cx, cy))
 							self.v_hist.append(xyz_p)
 
@@ -811,7 +854,7 @@ class CameraWorker(QtCore.QThread):
 							meta["meas_depth"] = depth_mm
 							meta["debug"] = debug_dict 
 							
-					# ---- STATE: PENDING (build confidence + initialize EKF) ----
+					# ---- STATE: PENDING (build confidence + initialise EKF) ----
 					elif self.det_state == "PENDING":
 						# pixel-velocity prediction from last 2 positions
 						pred = self.fallback_pixel_vel()
@@ -882,8 +925,8 @@ class CameraWorker(QtCore.QThread):
 								else:
 									print('ANY 4!!!')
 
-								if (ok_consecutive or ok_any4) and not self.tracker_initialized:
-									if self._initialize_tracker_from_observations():
+								if (ok_consecutive or ok_any4) and not self.tracker_initialised:
+									if self._initialise_tracker_from_observations():
 										self.det_state = "ASCENDING"
 										self.validated_detection = True
 										
@@ -898,6 +941,8 @@ class CameraWorker(QtCore.QThread):
 												pass
 										
 										self.event.emit("BALL DETECTED! Tracker ACTIVE")
+									else:
+										print("INIT FAILED")
 						else:
 							self.miss_streak += 1
 
@@ -905,10 +950,11 @@ class CameraWorker(QtCore.QThread):
 						if (time.time() - self.detect_started_t) > self.PENDING_TIMEOUT_S or self.miss_streak >= self.PENDING_MISS_LIMIT:
 							self.det_state = "IDLE"
 							self.validated_detection = False
-							self.tracker_initialized = False
+							self.tracker_initialised = False
 							self.hit_streak = 0
 							self.miss_streak = 0
 							self.pos_hist.clear()
+							self.intercepts.clear()
 							self.v_hist.clear()
 							self.tracker_observations.clear()
 							self.trajectory_points = []
@@ -981,6 +1027,7 @@ class CameraWorker(QtCore.QThread):
 										intercept_uv = (p_hit - self.plane.p0) @ self.plane.R_w
 										x_mm = float(intercept_uv[0]*1000.0)
 										y_mm = float(intercept_uv[2]*1000.0)
+										self.intercepts.append((now, x_mm, y_mm))
 										
 										meta["intercept_t"] = float(t_hit)
 										meta["intercept_xyz"] = [float(p_hit[0]), float(p_hit[1]), float(p_hit[2])]
@@ -995,13 +1042,14 @@ class CameraWorker(QtCore.QThread):
 												# Send to Arduino (if enabled)
 												if self.send_to_arduino and self.hw and (now - self._last_hw_tx) >= self._hw_min_period:
 													try:
-														# Send using Smart target command (U) for time-aligned intercept
-														cmd = f"U,{x_out:.1f},{y_out:.1f}"
+														cmd = f"T,{x_out:.1f},{y_out:.1f}"
 														self._hw_send(cmd)
 														self._last_hw_tx = now
+
+														meta["sent_intercept"] = True
 														
 														self.hw.poll_print(1)
-														self.event.emit(f"Descent intercept: ({x_out:.1f}, {y_out:.1f})")
+														# self.event.emit(f"Descent intercept: ({x_out:.1f}, {y_out:.1f})")
 														
 													except Exception as e:
 														self.event.emit(f"[HW] Arduino send failed: {e}")
@@ -1034,15 +1082,19 @@ class CameraWorker(QtCore.QThread):
 						if cxy is not None and depth_mm is not None:
 							cx, cy = cxy
 							depth_m = depth_mm / 1000.0
-							
-							# Update tracker with measurement                     
-							if self.tracker is not None and self.tracker_initialized: 
+
+							# Update tracker with measurement
+							if self.tracker is not None and self.tracker_initialised: 
 								try:
 									meas_p3d = np.asarray(xyz_p, float)
-									self.tracker.update_xyz(meas_p3d, gate_alpha=GATE_ALPHA, t_abs=now)
+									# BallisticLSQ uses internal gating; do not pass gate_alpha
+									if isinstance(self.tracker, BallisticLSQ):
+										self.tracker.update_xyz(meas_p3d, t_abs=now)
+									else:
+										self.tracker.update_xyz(meas_p3d, gate_alpha=GATE_ALPHA, t_abs=now)
 								except Exception as e:
-									self.event.emit(f"EKF update failed: {e}")
-							
+									self.event.emit(f"Predictor update failed: {e}")
+
 							self.ball_depth_mm = float(depth_mm)
 							self.pos_hist.append((cx, cy))
 							self.v_hist.append(xyz_p)
@@ -1067,7 +1119,7 @@ class CameraWorker(QtCore.QThread):
 							if not self.ball_out_of_frame:
 								self.miss_streak += 1
 							else:
-								# Ball is expected to be out of frame, don't penalize
+								# Ball is expected to be out of frame, don't penalise
 								pass
 							self.v_hist.append(p_pred)
 							# self.pos_hist.append((pred_px[0], pred_px[1]))
@@ -1078,12 +1130,13 @@ class CameraWorker(QtCore.QThread):
 									self._postroll_until = time.time() + POSTBUFFER_SEC
 								self.det_state = "IDLE"
 								self.validated_detection = False
-								self.tracker_initialized = False
+								self.tracker_initialised = False
 								self.tracker = None
 								self.hit_streak = 0
 								self.miss_streak = 0
 								self.pos_hist.clear()
 								self.v_hist.clear()
+								self.intercepts.clear()
 								self.trajectory_points = []
 								self.event.emit("Ball lost - EKF reset")
 
@@ -1094,12 +1147,13 @@ class CameraWorker(QtCore.QThread):
 							# Invalid trajectory - reset to IDLE
 							self.det_state = "IDLE"
 							self.validated_detection = False
-							self.tracker_initialized = False
+							self.tracker_initialised = False
 							self.tracker = None
 							self.hit_streak = 0
 							self.miss_streak = 0
 							self.pos_hist.clear()
 							self.v_hist.clear()
+							self.intercepts.clear()
 							self.phase_start_time.clear()
 							self.trajectory_points = []
 
@@ -1136,12 +1190,13 @@ class CameraWorker(QtCore.QThread):
 					
 						self.det_state = "PAUSE"
 						self.validated_detection = False
-						self.tracker_initialized = False
+						self.tracker_initialised = False
 						self.hit_streak = 0
 						self.miss_streak = 0
 						self.pos_hist.clear()
 						self.v_hist.clear()
 						self.tracker_observations.clear()
+						self.intercepts.clear()
 						self.trajectory_points = []
 						# Trigger post-roll to save the successful intercept
 						if self.enable_record and self.review and self.review.active:
@@ -1271,7 +1326,7 @@ class CameraWorker(QtCore.QThread):
 			# (Re)build ReviewCapture with current scale/intrinsics
 			self.review = ReviewCapture(
 				enabled=self.enable_record,
-				fps=1.0/EKF_DT,
+				fps=90,
 				keep_every=1,
 				depth_scale=self.depth_scale,
 				intrinsics=self.intrinsics,
@@ -1307,7 +1362,7 @@ class CameraWorker(QtCore.QThread):
 				# Hole fill: Light
 				self.hole_fill.set_option(rs.option.holes_fill, 1)
 				
-				self.event.emit("Depth filters initialized with disparity transform")
+				self.event.emit("Depth filters initialised with disparity transform")
 			except Exception as e:
 				self.event.emit(f"Filter init failed: {e}")
 				self.depth_to_disparity = None
@@ -1430,7 +1485,7 @@ class CameraWorker(QtCore.QThread):
 
 		# Light cleanup (keeps small objects; avoids merging big regions too early)
 		# TESTTT THIS
-		# mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN, np.ones((3,3), np.uint8))
+		mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN, np.ones((3,3), np.uint8))
 
 		# 2) Connected components (fast blob stats)
 		num, labels, stats, centroids = cv2.connectedComponentsWithStats(mask, connectivity=8)
@@ -1672,7 +1727,7 @@ class CameraWorker(QtCore.QThread):
 			#   - keep it sticky to the EKF while still allowing radius correctness to dominate
 			d_pred = np.hypot(cx_fit - pred_xy[0], cy_fit - pred_xy[1])
 			err_r  = abs(r_phys - float(r_fit))
-			err_d  = d_pred / max(1.0, r_phys)  # normalize by size
+			err_d  = d_pred / max(1.0, r_phys)  # normalise by size
 
 			score = (1.0 * err_r) + (0.5 * r_phys * err_d)
 
@@ -2022,40 +2077,61 @@ class CameraWorker(QtCore.QThread):
 		return (PINGPONG_RADIUS_MM / 1000.0) * float(self.intrinsics.fx) / depth_m
 	
 	# ---------- Tracker -----------------
-	def _initialize_tracker_from_observations(self):
-		"""Initialize tracker from accumulated (time, position) observations."""
+	def _initialise_tracker_from_observations(self):
+		"""Initialise tracker from accumulated (time, position) observations."""
 		if len(self.tracker_observations) < 2:
 			return False
+
+		g_vec = self._gravity_vec_from_plane()
+
+		cfg_key = _PRED_KEY_MAP.get(self.predictor_mode)
+		cfg = _PREDICTOR_CONFIGS.get(cfg_key, {})
+		params = cfg.get("params", {})
+
+		def _val(name):
+			v = params.get(name, None)
+			if isinstance(v, dict):
+				return v.get("default")
+			return v 
+
+		R_XYZ = (_val("R_xyz_0"),_val("R_xyz_1"),_val("R_xyz_2"))
 		
-		try:
-			g_vec = self._gravity_vec_from_plane()
-			
-			if self.predictor_mode == "lsq":
-				self.tracker = BallisticLSQ(g=g_vec, R_xyz=R_XYZ)
-			if self.predictor_mode == "polyfit":
-				self.tracker = SimpleBallisticPolyfit(g=g_vec, R_xyz=R_XYZ)
-			elif self.predictor_mode == "kf_nodrag":
-				self.tracker = KalmanFilter3D(g=g_vec, gamma=0.0, Q_pos=Q_POS, Q_vel=Q_VEL, R_xyz=R_XYZ)
-			elif self.predictor_mode == "kf_linear":
-				#? Linear drag coefficient (tune this!)
-				gamma = 0.5  # Adjust based on your ball properties
-				self.tracker = KalmanFilter3D(g=g_vec, gamma=gamma, Q_pos=Q_POS, Q_vel=Q_VEL, R_xyz=R_XYZ)
-			elif self.predictor_mode == "ekf_quadratic":
-				self.tracker = EKF3DDrag(g=g_vec, beta_drag=BETA_DRAG, Q_pos=Q_POS, Q_vel=Q_VEL, R_xyz=R_XYZ)
-			else:
-				return False
-			
-			# Initialize with all accumulated observations
-			obs_list = list(self.tracker_observations)
-			self.tracker.initialize(obs_list)
-			self.tracker_initialized = True
-			
-			self.event.emit(f"Tracker initialized: {self.predictor_mode.upper()} with {len(obs_list)} observations")
-			return True
-		
-		except Exception as e:
-			self.event.emit(f"Tracker init failed: {e}")
+		if self.predictor_mode == "lsq":
+			gate_alpha = _val("gate_alpha")
+			halflife_t = _val("halflife_t")
+			self.tracker = BallisticLSQ(g=g_vec, 
+							R_xyz=R_XYZ, 
+							halflife_t=halflife_t, 
+							gate_alpha=gate_alpha)
+		elif self.predictor_mode == "polyfit":
+			self.tracker = SimpleBallisticPolyfit(
+							g=g_vec, 
+							R_xyz=R_XYZ)
+		elif self.predictor_mode in ("kf_nodrag", "kf_linear"):
+			gamma = _val("gamma")
+			Q_POS = _val("Q_pos")
+			Q_VEL = _val("Q_vel")
+			if self.predictor_mode == "kf_nodrag": gamma = 0.0
+			self.tracker = KalmanFilter3D( g=g_vec, gamma=gamma, Q_pos=Q_POS, Q_vel=Q_VEL, R_xyz=R_XYZ)
+
+		elif self.predictor_mode == "ekf_quadratic":
+			beta_drag = _val("beta_drag")
+			Q_POS = _val("Q_pos")
+			Q_VEL = _val("Q_vel")
+			self.tracker = EKF3DDrag(g=g_vec, beta_drag=float(beta_drag),Q_pos=Q_POS, Q_vel=Q_VEL, R_xyz=R_XYZ)
+		else:
+			print(f"[TRACKER] Unknown predictor mode: {self.predictor_mode}")
 			return False
+		
+		# Initialize with all accumulated observations
+		obs_list = list(self.tracker_observations)
+		self.tracker.initialise(obs_list)
+		self.tracker_initialised = True
+		
+		self.event.emit(f"Tracker initialized: {self.predictor_mode.upper()} with {len(obs_list)} observations")
+		return True
+		
+	
 
 	# ---------- Request reconfiguration ----------
 	@QtCore.pyqtSlot(bool, bool, bool)
@@ -2340,15 +2416,25 @@ class MainWindow(QtWidgets.QMainWindow):
 
 			def _on_enable_output():
 				try:
+					import time
 					port = port_edit.text().strip()
 					baud = int(baud_spin.value())
-					# Ensure we’re connected if the user intends to control Arduino
-					if not self.worker.send_to_arduino:
-						self.worker.set_send_arduino(port_in=port, baud_in=baud)
-					# Give MCU a tick on first connect, then send Idle to go green
-					QtCore.QTimer.singleShot(100, lambda: self.worker._hw_send("I", force=True))
+					
+					# Force disconnect if already connected (prevents stale connections)
+					if self.worker.hw is not None or self.worker.send_to_arduino:
+						print("[UI] Disconnecting existing connection before reconnecting...")
+						self.worker._disconnect_arduino()
+						time.sleep(0.15)  # Give port time to fully release
+					
+					# Now connect
+					print(f"[UI] Connecting to {port} @ {baud}...")
+					self.worker.set_send_arduino(port_in=port, baud_in=baud)  # always try (re)connect
+					# Give the board time to finish any bootloader reset, then idle:
+					QtCore.QTimer.singleShot(600, lambda: (self.worker.hw and hasattr(self.worker.hw, "idle") and self.worker.hw.idle()))
 				except Exception as e:
 					print("[UI] Enable Output failed:", e)
+					import traceback
+					traceback.print_exc()  # Better debugging
 
 			def do_disconnect():
 				self.worker._disconnect_arduino()
@@ -2867,6 +2953,33 @@ class MainWindow(QtWidgets.QMainWindow):
 				"}"
 			)
 	
+def _load_predictor_configs():
+    """Load predictor_hyperparameters.json and seed global gating from LSQ."""
+    global _PREDICTOR_CONFIGS, GATE_ALPHA
+    cfg_path = os.path.join(os.path.dirname(__file__), "predictor_hyperparameters.json")
+    try:
+        with open(cfg_path, "r", encoding="utf-8") as f:
+            _PREDICTOR_CONFIGS = json.load(f)
+    except Exception as e:
+        print(f"[PRED] Failed to load predictor_hyperparameters.json: {e}")
+        _PREDICTOR_CONFIGS = {}
+
+    # Optionally seed GATE_ALPHA from LSQ config
+    try:
+        lsq_params = _PREDICTOR_CONFIGS.get("LSQ", {}).get("params", {})
+        ga = lsq_params.get("gate_alpha")
+        if isinstance(ga, dict):
+            ga_val = ga.get("value", ga.get("default"))
+        else:
+            ga_val = ga
+        if ga_val is not None:
+            GATE_ALPHA = float(ga_val)
+    except Exception:
+        pass
+
+
+
+
 
 def main():
 	app = QtWidgets.QApplication(sys.argv)

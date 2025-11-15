@@ -34,6 +34,7 @@ class Gantry:
 
     # ----- lifecycle -------
     def close(self):
+        """Stop TX thread and close serial port"""
         self._tx_run = False
         try:
             self._tx_thread.join(timeout=0.5)
@@ -43,6 +44,7 @@ class Gantry:
             self.ser.close()
         except Exception:
             pass
+        print("[Gantry] Connection closed")
 
     # ---- public API ----
     def target(self, x, y):
@@ -74,13 +76,6 @@ class Gantry:
         except Exception:
             pass
         return None
-
-    def close(self):
-        self._tx_run = False
-        try: self._tx_thread.join(timeout=0.5)
-        except Exception: pass
-        try: self.ser.close()
-        except Exception: pass
 
     # ---- internals ----
     def _try_write_now(self, s: str) -> bool:
@@ -154,7 +149,7 @@ class Gantry:
 
             # 2) Otherwise send one LO if available
             try:
-                lo = self._tx_lo.get(timeout=0.05)
+                lo = self._tx_lo.get(timeout=0.01)  # OPTIMIZED: 10ms for better responsiveness
             except queue.Empty:
                 continue
             self._safe_write(lo)

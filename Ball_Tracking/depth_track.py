@@ -112,7 +112,7 @@ def depth_detection(depth_frame, depth_scale, ball_depth, expected_radius, predi
 
 		radius_diff = abs(radius - expected_radius)
 
-		# Combined score: prioritize radius closeness
+		# Combined score: prioritise radius closeness
 		if radius_diff < 10 and radius_diff < best_score:
 			best_score = radius_diff
 			best_contour = cnt
@@ -192,9 +192,9 @@ def predict_radius(calibrated_radius, calibrated_depth, current_depth):
 def display_depth_image(depth_image, depth_scale):
 	
 	depth_mm = depth_image * depth_scale * 1000
-	# Normalize to 0-255 range for display
+	# Normalise to 0-255 range for display
 	norm_depth = np.zeros_like(depth_mm, dtype=np.uint8)
-	cv2.normalize(depth_mm, norm_depth, 0, 255, cv2.NORM_MINMAX)
+	cv2.normalise(depth_mm, norm_depth, 0, 255, cv2.NORM_MINMAX)
 	depth_colormap = cv2.applyColorMap(norm_depth, cv2.COLORMAP_JET)
 	return depth_colormap
 
@@ -218,7 +218,7 @@ def main():
 	depth_profile = profile.get_stream(rs.stream.depth)
 	intrinsics = depth_profile.as_video_stream_profile().get_intrinsics()
 	
-	# Initialize variables
+	# Initialise variables
 	ball_depth = 0
 	radius = 0
 	fast_mode = False

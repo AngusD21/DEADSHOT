@@ -126,7 +126,7 @@ class EKF3DDrag:
         self.H = np.zeros((3, self.n), float); self.H[0,0]=self.H[1,1]=self.H[2,2]=1.0
         self.I = np.eye(self.n, float)
 
-    def initialize(self, p_xyz, v_xyz=None):
+    def initialise(self, p_xyz, v_xyz=None):
         p = np.asarray(p_xyz, float).reshape(3)
         v = np.zeros(3, float) if v_xyz is None else np.asarray(v_xyz, float).reshape(3)
         self.x[:3], self.x[3:] = p, v
@@ -239,7 +239,7 @@ class InterceptSender:
 def display_depth_image(depth_image, depth_scale):
     depth_mm = depth_image * depth_scale * 1000.0
     norm = np.zeros_like(depth_mm, dtype=np.uint8)
-    cv2.normalize(depth_mm, norm, 0, 255, cv2.NORM_MINMAX)
+    cv2.normalise(depth_mm, norm, 0, 255, cv2.NORM_MINMAX)
     return cv2.applyColorMap(norm, cv2.COLORMAP_JET)
 
 def detect_circle_in_depth(depth_image, depth_scale):
@@ -543,7 +543,7 @@ def main():
                     p3d = rs.rs2_deproject_pixel_to_point(intrinsics, [float(cx), float(cy)], float(depth_m))
                     p3d = np.asarray(p3d, float)
                     ekf = EKF3DDrag(dt=EKF_DT, g=G_VECTOR, beta_drag=BETA_DRAG, Q_pos=Q_POS, Q_vel=Q_VEL, R_xyz=R_XYZ)
-                    ekf.initialize(p3d, v_xyz=None)
+                    ekf.initialise(p3d, v_xyz=None)
 
                     ball_centers_px = [(cx, cy)]
                     detected_ball = True

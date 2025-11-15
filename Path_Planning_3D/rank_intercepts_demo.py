@@ -213,7 +213,7 @@ def smooth_line(p_start: np.ndarray, p_end: np.ndarray, T: float, dt: float) -> 
 # Ranking and visualization
 # -------------------------
 
-def normalize(v: np.ndarray) -> np.ndarray:
+def normalise(v: np.ndarray) -> np.ndarray:
     n = np.linalg.norm(v)
     return v / (n + 1e-12)
 
@@ -245,7 +245,7 @@ def rank_along_trajectory(
         v = vels[i]
 
         if mode == "look_at":
-            z_des = normalize(-v)   # point tool +Z toward the ball (opposite velocity)
+            z_des = normalise(-v)   # point tool +Z toward the ball (opposite velocity)
             if np.linalg.norm(v) < 1e-6:
                 z_des = np.array([0, 0, 1.0])
         elif mode == "upright":
@@ -281,7 +281,7 @@ def plot_results(ax3d, pts: np.ndarray, result: dict, title: str):
     costs = result["costs"]
     best = result["best_idx"]
 
-    # Normalize colors over feasible points only
+    # Normalise colors over feasible points only
     finite_costs = costs[np.isfinite(costs)]
     if finite_costs.size > 0:
         cmin, cmax = np.percentile(finite_costs, 5), np.percentile(finite_costs, 95)

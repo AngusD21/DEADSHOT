@@ -29,7 +29,7 @@ class CalibrationWizard(QtWidgets.QWidget):
 		self.DROP_MAX_CLUSTERS   = 4
 
 		self.DROP_EXTEND_S         = 0.5     # seconds
-		self.DROP_EXTEND_GAP_S     = 0.1     # finalize if no agreeing point for this long
+		self.DROP_EXTEND_GAP_S     = 0.1     # finalise if no agreeing point for this long
 		self.DROP_EXTEND_RADIUS_MM = 30.0     # must be within this radius (plane-XY)
 		self._active_drop = None
 
@@ -477,7 +477,7 @@ class CalibrationWizard(QtWidgets.QWidget):
 		# From backing spin (programmatic changes/load)
 		backing_spin.valueChanged.connect(lambda v: set_all_from_value(v))
 
-		# Initialize visual controls to current backing value
+		# Initialise visual controls to current backing value
 		set_all_from_value(backing_spin.value())
 	
 	def _refresh_drops_table(self):
@@ -867,7 +867,7 @@ class CalibrationWizard(QtWidgets.QWidget):
 		if ad is None:
 			return
 
-		# finalize if window/gap expired
+		# finalise if window/gap expired
 		if (t - ad["t_start"]) > self.DROP_EXTEND_S or (t - ad["t_last"]) > self.DROP_EXTEND_GAP_S:
 			self._drop_last_set_ts = ad["t_last"]    # enter refractory now
 			self._active_drop = None
@@ -899,7 +899,7 @@ class CalibrationWizard(QtWidgets.QWidget):
 
 	# ---------- Save / flip propagation ----------
 
-	def _canonicalize_base_from_current(self):
+	def _canonicalise_base_from_current(self):
 		if self.plane is None:
 			return
 		# Current displayed pose
@@ -971,7 +971,7 @@ class CalibrationWizard(QtWidgets.QWidget):
 		})
 
 		# # 2) Bake current locals into base to persist them
-		# self._canonicalize_base_from_current()
+		# self._canonicalise_base_from_current()
 
 		# # 3) Reset locals to zero and reflect to UI
 		

@@ -1,7 +1,7 @@
 import numpy as np
 from wx250s_kinematics import ik, fk   # uses your DH + IK routine  (HTM in mm, joints in deg)
 
-def _normalize(v, eps=1e-9):
+def _normalise(v, eps=1e-9):
     n = np.linalg.norm(v)
     return v / (n + eps)
 
@@ -13,11 +13,11 @@ def make_pose_mm(p_m, v_mps, mode="face", up=np.array([0.0, 0.0, 1.0])):
     if mode == "up" or np.linalg.norm(v_mps) < 1e-6:
         R = np.eye(3)
     else:
-        z = -_normalize(np.asarray(v_mps, float))           # tool-Z faces ball
+        z = -_normalise(np.asarray(v_mps, float))           # tool-Z faces ball
         x = np.cross(up, z)
         if np.linalg.norm(x) < 1e-6:                        # fallback if colinear
             x = np.cross(np.array([0.0, 1.0, 0.0]), z)
-        x = _normalize(x)
+        x = _normalise(x)
         y = np.cross(z, x)
         R = np.column_stack([x, y, z])
 

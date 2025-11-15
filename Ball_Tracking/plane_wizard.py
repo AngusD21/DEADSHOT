@@ -738,7 +738,7 @@ class PlaneSetupWizard(QtWidgets.QWidget):
 					self.sp_vn.setData(v_coord, n_coord, brush=brush, pen=None, size=3)
 				return
 
-			# SLOW PATH (still optimized): compute RGBA once, quantize, reuse brushes
+			# SLOW PATH (still optimised): compute RGBA once, quantize, reuse brushes
 			# Base color
 			if want_depth:
 				rgb01 = self._apply_jet_colour_by_cam_dist(xyz8)
@@ -1042,7 +1042,7 @@ class PlaneSetupWizard(QtWidgets.QWidget):
 		self.saved.emit({})
 
 		# Bake current locals into base
-		self._canonicalize_base_from_current()
+		self._canonicalise_base_from_current()
 
 		# ---- Reset locals so we don't re-apply on next load ----
 		self._pl_off_local = np.zeros(3, dtype=float)
@@ -1055,7 +1055,7 @@ class PlaneSetupWizard(QtWidgets.QWidget):
 					(self.s_yw2, self.v2i_yw2), (self.s_pt2, self.v2i_pt2), (self.s_rl2, self.v2i_rl2)):
 			s.blockSignals(True); s.setValue(v2i(0.0)); s.blockSignals(False)
 
-		# Now serialize with locals = 0
+		# Now serialise with locals = 0
 		state = self._state_to_dict()
 		try:
 			with open(self.config_path, "w", encoding="utf-8") as f:
@@ -1065,7 +1065,7 @@ class PlaneSetupWizard(QtWidgets.QWidget):
 		except Exception as e:
 			QtWidgets.QMessageBox.warning(self, "Save error", f"Could not write config:\n{e}")
 
-	def _canonicalize_base_from_current(self):
+	def _canonicalise_base_from_current(self):
 		if self.plane is None:
 			return
 
@@ -1073,7 +1073,7 @@ class PlaneSetupWizard(QtWidgets.QWidget):
 		R_cur = np.column_stack([np.asarray(self.plane.u), 
 								np.asarray(self.plane.n),
 								np.asarray(self.plane.v)])
-		# R_cur = self._orthonormalize(R_cur)
+		# R_cur = self._orthonormalise(R_cur)
 		p0_cur = np.asarray(self.plane.p0, float)
 
 		# Local transforms currently in the UI
@@ -1081,7 +1081,7 @@ class PlaneSetupWizard(QtWidgets.QWidget):
 		off_loc = np.asarray(self._pl_off_local, float)
 		R_base = R_cur @ R_loc.T
 
-		# R_base = self._orthonormalize(R_base)
+		# R_base = self._orthonormalise(R_base)
 		p0_base = p0_cur - R_base @ off_loc
 
 		self._pl_R_base = R_base
@@ -1723,7 +1723,7 @@ class PlaneSetupWizard(QtWidgets.QWidget):
 		# From backing spin (programmatic changes/load)
 		backing_spin.valueChanged.connect(lambda v: set_all_from_value(v))
 
-		# Initialize visual controls to current backing value
+		# Initialise visual controls to current backing value
 		set_all_from_value(backing_spin.value())
 
 	@QtCore.pyqtSlot(QtGui.QImage)

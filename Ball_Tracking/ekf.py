@@ -2,8 +2,8 @@
 # Ball trajectory predictors with unified interface
 # All predictors support:
 #   - Variable timesteps (dt not assumed constant)
-#   - Initialization from multiple (t, xyz) observations
-#   - Common API: initialize, predict, update_xyz, simulate_trajectory, predict_intercept_with_plane
+#   - Initialisation from multiple (t, xyz) observations
+#   - Common API: initialise, predict, update_xyz, simulate_trajectory, predict_intercept_with_plane
 
 from __future__ import annotations
 import time
@@ -106,8 +106,8 @@ class KalmanFilter3D:
         self.I = np.eye(self.n, dtype=float)
         self._last_t = None
 
-    def initialize(self, observations: list[tuple[float, np.ndarray]]):
-        """Initialize from list of (time, position) observations"""
+    def initialise(self, observations: list[tuple[float, np.ndarray]]):
+        """Initialise from list of (time, position) observations"""
         if len(observations) == 0:
             return
         
@@ -310,8 +310,8 @@ class EKF3DDrag:
         self.I = np.eye(self.n, dtype=float)
         self._last_t = None
 
-    def initialize(self, observations: list[tuple[float, np.ndarray]]):
-        """Initialize from list of (time, position) observations"""
+    def initialise(self, observations: list[tuple[float, np.ndarray]]):
+        """Initialise from list of (time, position) observations"""
         if len(observations) == 0:
             return
         
@@ -479,14 +479,8 @@ class EKF3DDrag:
 
 class BallisticLSQ:
     """Least-squares ballistic predictor: p(t) = p0 + v0*t + 0.5*g*t^2"""
-    def __init__(
-        self,
-        g=(0.0, 9.81, 0.0),
-        R_xyz=(5e-4, 5e-4, 1e-3),
-        max_points=64,
-        init_pos_var=1e-2,
-        init_vel_var=1e-1
-    ):
+    def __init__(self, g=(0.0, 9.81, 0.0), R_xyz=(5e-4, 5e-4, 1e-3), max_points=100, init_pos_var=1e-2, init_vel_var=1e-1, halflife_t=0.0, gate_alpha=0.0):
+
         self.g = np.asarray(g, float).reshape(3)
         self.R = np.diag(R_xyz).astype(float)
         self.obs = deque(maxlen=int(max_points))
@@ -494,8 +488,11 @@ class BallisticLSQ:
         self.x = np.zeros(6, float)
         self.P = np.diag([init_pos_var]*3 + [init_vel_var]*3).astype(float)
 
-    def initialize(self, observations: list[tuple[float, np.ndarray]]):
-        """Initialize from list of (time, position) observations"""
+        self.weight_halflife = float(halflife_t)
+        self.gate_alpha = gate_alpha
+
+    def initialise(self, observations: list[tuple[float, np.ndarray]]):
+        """Initialise from list of (time, position) observations"""
         self.obs.clear()
         
         if len(observations) == 0:
@@ -506,30 +503,51 @@ class BallisticLSQ:
         
         self._update_state_from_fit()
 
-    def _fit_axis(self, t, y, g_axis):
-        """Fit one axis: y = p0 + v0*t (after removing gravity term)"""
+    def _fit_axis(self, t, y, g_axis, w=None):
+        """Fit one axis: y = p0 + v0*t (after removing gravity term). Optional weights."""
         A = np.column_stack([np.ones_like(t), t])
         b = y - 0.5 * g_axis * t**2
-        theta, *_ = np.linalg.lstsq(A, b, rcond=None)
+
+        if w is None:
+            theta, *_ = np.linalg.lstsq(A, b, rcond=None)
+        else:
+            w = np.asarray(w, float)
+            # sqrt-weights trick: solve (sqrt(W)A) θ = sqrt(W)b
+            W_sqrt = np.sqrt(w)[:, None]  # (n,1)
+            A_w = W_sqrt * A
+            b_w = W_sqrt[:, 0] * b
+            theta, *_ = np.linalg.lstsq(A_w, b_w, rcond=None)
+
         return float(theta[0]), float(theta[1])
 
+
     def _fit(self):
-        """Fit parabola to all observations"""
         if len(self.obs) < 2:
             return None
-        
+
         t_arr = np.array([ti for (ti, _) in self.obs], float)
         P = np.stack([pi for (_, pi) in self.obs], axis=0)
-        
+
         t0 = t_arr[0]
         t_rel = t_arr - t0
-        
+
+        w = None
+        if self.weight_halflife > 0.0:
+            t_last = t_arr[-1]
+            dt = t_last - t_arr
+            # half-life scheme: every 'weight_halflife' seconds weight halves
+            hl = max(self.weight_halflife, 1e-6)
+            w = 0.5 ** (dt / hl)
+            # avoid completely zero weights
+            w = np.clip(w, 1e-3, 1.0)
+
         p0 = np.zeros(3)
         v0 = np.zeros(3)
         for k in range(3):
-            p0[k], v0[k] = self._fit_axis(t_rel, P[:, k], self.g[k])
-        
+            p0[k], v0[k] = self._fit_axis(t_rel, P[:, k], self.g[k], w=w)
+
         return t0, p0, v0
+
 
     def _update_state_from_fit(self):
         """Update x from current fit"""
@@ -554,19 +572,41 @@ class BallisticLSQ:
                 self.x[:3] = p0 + v0 * dt + 0.5 * self.g * dt**2
                 self.x[3:] = v0 + self.g * dt
 
-    def predict(self, dt: float = None, t_abs: float = None) -> tuple[np.ndarray, np.ndarray]:
-        """Predict state (LSQ refits on each call)"""
-        self._update_state_from_fit()
+    def predict(self, dt: float = None, t_abs: float = None):
+        """
+        Predict state at t_abs or dt after last observation using the fitted LSQ parabola.
+        """
+        if len(self.obs) == 0:
+            return self.x.copy(), self.P.copy()
+
+        fit = self._fit()
+        if fit is None:
+            self._update_state_from_fit()
+            return self.x.copy(), self.P.copy()
+
+        t0, p0, v0 = fit
+
+        if t_abs is not None:
+            t_rel = float(t_abs - t0)
+        elif dt is not None:
+            t_last = self.obs[-1][0]
+            t_rel = float((t_last + dt) - t0)
+        else:
+            t_last = self.obs[-1][0]
+            t_rel = float(t_last - t0)
+
+        self.x[:3] = p0 + v0 * t_rel + 0.5 * self.g * t_rel**2
+        self.x[3:] = v0 + self.g * t_rel
         return self.x.copy(), self.P.copy()
 
-    def update_xyz(self, z_xyz: np.ndarray, gate_alpha: float | None = None, t_abs: float = None):
+    def update_xyz(self, z_xyz: np.ndarray, t_abs: float = None):
         """Add new observation and refit"""
         if t_abs is None:
             t_abs = time.time()
         
         z = np.asarray(z_xyz, dtype=float).reshape(3)
         
-        if gate_alpha is not None and len(self.obs) >= 2:
+        if self.gate_alpha > 0.0 and len(self.obs) >= 2:
             self._update_state_from_fit()
             y = z - self.x[:3]
             
@@ -576,8 +616,8 @@ class BallisticLSQ:
                 d2 = float(y @ (np.linalg.pinv(self.R) @ y))
             
             thresh = None
-            if gate_alpha >= 0.997:  thresh = 14.160
-            elif gate_alpha >= 0.99: thresh = 11.345
+            if self.gate_alpha >= 0.997:  thresh = 14.160
+            elif self.gate_alpha >= 0.99: thresh = 11.345
             else:                    thresh = 7.815
             
             if d2 > thresh:
@@ -706,8 +746,8 @@ class SimpleBallisticPolyfit:
         # Diagnostics
         self.last_fit_info = {}
 
-    def initialize(self, observations: list[tuple[float, np.ndarray]]):
-        """Initialize from list of (time, position) observations"""
+    def initialise(self, observations: list[tuple[float, np.ndarray]]):
+        """Initialise from list of (time, position) observations"""
         self.obs.clear()
         
         if len(observations) == 0:
