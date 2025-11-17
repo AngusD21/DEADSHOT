@@ -106,10 +106,18 @@ float SOFT_MARGIN = 20.0f;
 
 //////////////////// SPEED LIMITS ////////////////////
 float MAX_V_MANUAL = 800.0f;         // Joystick control
-float MAX_A_MANUAL = 6000.0f;
+float MAX_A_MANUAL = 2000.0f;
 
 float MAX_V_MOVE = 1200.0f;          // G-code moves
-float MAX_A_MOVE = 8000.0f;
+float MAX_A_MOVE = 2000.0f;
+
+// About ~1.0 m/s max speed
+// constexpr float MAX_SPEED_STEPS  = 3500.0;   // steps/s  (~1050 mm/s)
+// constexpr float MAX_ACCEL_STEPS  = 3000.0;   // steps/s^2 (~900 mm/s^2)
+
+// // If you want a "fast mode", you can later try:
+// constexpr float FAST_SPEED_STEPS = 4500.0;   // steps/s  (~1350 mm/s)
+// constexpr float FAST_ACCEL_STEPS = 4500.0;   // steps/s^2 (~1350 mm/s^2)
 
 //////////////////// SYSTEM STATE ////////////////////
 struct DebouncedInput {
@@ -473,21 +481,21 @@ void printHelp() {
   Serial.print(F("  Home offset: "));
   Serial.println(F("mm"));
   
-  Serial.println(F("\nCOMMANDS:"));
-  Serial.println(F("  H           - Home the system (finds physical limits)"));
-  Serial.println(F("  T,x,y       - Move to X,Y position (mm)"));
-  Serial.println(F("  S           - Status report"));
-  Serial.println(F("  V           - Verbose pin states"));
-  Serial.println(F("  X           - Emergency stop"));
-  Serial.println(F("  0           - Clear ESTOP / go IDLE"));
-  Serial.println(F("  M           - Enable manual joystick"));
-  Serial.println(F("  ?           - This help"));
+  // Serial.println(F("\nCOMMANDS:"));
+  // Serial.println(F("  H           - Home the system (finds physical limits)"));
+  // Serial.println(F("  T,x,y       - Move to X,Y position (mm)"));
+  // Serial.println(F("  S           - Status report"));
+  // Serial.println(F("  V           - Verbose pin states"));
+  // Serial.println(F("  X           - Emergency stop"));
+  // Serial.println(F("  0           - Clear ESTOP / go IDLE"));
+  // Serial.println(F("  M           - Enable manual joystick"));
+  // Serial.println(F("  ?           - This help"));
   
-  Serial.println(F("\nPARAMETER COMMANDS (P,KEY,VALUE):"));
-  Serial.println(F("  P,MAX_X,val   - Set X workspace size"));
-  Serial.println(F("  P,MAX_Y,val   - Set Y workspace size"));
-  Serial.println(F("  P,SOFT_M,val  - Set soft limit margin"));
-  Serial.println(F("  P,ASSUME_C,1  - Assume already at center (skip homing)"));
+  // Serial.println(F("\nPARAMETER COMMANDS (P,KEY,VALUE):"));
+  // Serial.println(F("  P,MAX_X,val   - Set X workspace size"));
+  // Serial.println(F("  P,MAX_Y,val   - Set Y workspace size"));
+  // Serial.println(F("  P,SOFT_M,val  - Set soft limit margin"));
+  // Serial.println(F("  P,ASSUME_C,1  - Assume already at center (skip homing)"));
 
   Serial.println(F("============================================\n"));
 }
@@ -561,6 +569,14 @@ void handleCommand(String cmd) {
         mode = MODE_MOVING;
         setLedByMode();
         moveToXY(absX, absY);
+
+        uint32_t t_ms = millis();
+        Serial.print("ACK_T,");
+        Serial.print(absX, 1);
+        Serial.print(",");
+        Serial.print(absY, 1);
+        Serial.print(",");
+        Serial.println(t_ms); 
       } else {
         Serial.println(F("ERROR: T command format: T,x,y"));
       }
@@ -624,6 +640,7 @@ void handleCommand(String cmd) {
             Serial.print(F(","));
             Serial.print(centerY, 1);
             Serial.println(F(")"));
+            setLedByMode();
           }
           return;
         }
@@ -647,16 +664,23 @@ void handleCommand(String cmd) {
       return;
     }
 
+    if (mainCmd == "Q") {
+      sendStatus();
+      return;
+    }
+
+    if (mainCmd == "TS") {
+      uint32_t t_ms = millis();
+      Serial.print("ACK_TS,");
+      Serial.println(t_ms); 
+      return;
+    }
+
   }
   // Commands that work without homing
   if (1) {
     if (mainCmd == "?" || mainCmd == "HELP") {
       printHelp();
-      return;
-    }
-    
-    if (mainCmd == "S") {
-      sendStatus();
       return;
     }
     
@@ -815,11 +839,11 @@ void setup() {
   
   printHelp();
   
-  Serial.println(F("Initial limit states:"));
-  Serial.print(F("  X limit: "));
-  Serial.println(digitalRead(PIN_LIM_X) ? "NOT triggered" : "TRIGGERED");
-  Serial.print(F("  Y limit: "));
-  Serial.println(digitalRead(PIN_LIM_Y) ? "NOT triggered" : "TRIGGERED");
+  // Serial.println(F("Initial limit states:"));
+  // Serial.print(F("  X limit: "));
+  // Serial.println(digitalRead(PIN_LIM_X) ? "NOT triggered" : "TRIGGERED");
+  // Serial.print(F("  Y limit: "));
+  // Serial.println(digitalRead(PIN_LIM_Y) ? "NOT triggered" : "TRIGGERED");
   
   mode = MODE_NOT_HOMED;
   setLedByMode();

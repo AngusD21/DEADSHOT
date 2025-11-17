@@ -205,7 +205,6 @@ class ReviewCapture:
 		intercepts = 0
 		for md in self.meta:
 			if isinstance(md, dict):
-				if "ekf_state" in md: ekf_active += 1
 				if "ekf_pred" in md: ekf_pred_cnt += 1
 				if "intercept_t" in md and md["intercept_t"] is not None: intercepts += 1
 		
@@ -895,26 +894,25 @@ class ReviewWizard(QtWidgets.QWidget):
 						img[y, x] = (255, 200, 50)  # BGR cyan-ish; tweak to taste
 	
 		elif mode == "Prediction":
-			if state in ["TRACKING", "PENDING"] and debug is not None:
+			if state not in ["IDLE", "UNKNOWN", "INTERCEPTED"] and debug is not None:
 				if state == "PENDING":
 					pred = debug.get("prediction")
 					rad = debug.get("calib_radius_px")
 				else:
 					pred = m.get("pred_px")
 					rad = m.get("pred_r")
+				
+				if img.ndim == 3 and img.shape[2] == 3:
+					img_gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)   # (H,W)
+					img = cv2.cvtColor(img_gray, cv2.COLOR_GRAY2BGR) 
 
-				if pred is not None:
-					if img.ndim == 3 and img.shape[2] == 3:
-						img_gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)   # (H,W)
-						img = cv2.cvtColor(img_gray, cv2.COLOR_GRAY2BGR) 
-
-					h, w = img.shape[:2]
-					px = int(np.clip(pred[0], 0, w-1))
-					py = int(np.clip(pred[1], 0, h-1))
-					cv2.circle(img, (px, py), int(rad), (255, 0, 255), 2, lineType=cv2.LINE_AA)
+				h, w = img.shape[:2]
+				px = int(np.clip(pred[0], 0, w-1))
+				py = int(np.clip(pred[1], 0, h-1))
+				cv2.circle(img, (px, py), int(rad), (255, 0, 255), 2, lineType=cv2.LINE_AA)
 	
 
-		elif mode == "Depth Band" or  mode == "Band + Pred" or mode == "Band + Pred + Height":
+		elif mode == "Depth Band" or  mode == "Band + Pred":
 			# === Thresholded band mask: depth ∈ [center±tol], no tinting ===
 			depth_u16 = self.data.depth_frames[idx]
 			scale_mm = float(self.data.depth_scale or 0.001) * 1000.0
@@ -923,7 +921,7 @@ class ReviewWizard(QtWidgets.QWidget):
 			debug = m.get("debug") or {}
 			state = m.get("state", "UNKNOWN")
 
-			if state in ["TRACKING", "PENDING"] and debug is not None:
+			if state not in ["IDLE", "UNKNOWN", "INTERCEPTED"] and debug is not None:
 				if state == "PENDING":
 					pred = debug.get("prediction")
 					rad = debug.get("calib_radius_px")
@@ -935,71 +933,55 @@ class ReviewWizard(QtWidgets.QWidget):
 					ball_depth_mm = m.get("pred_depth")
 					# rad = m.get("meas_r")
 
-				stages = debug.get("stages")
-				params = stages[-1]["params"]
-				search_radius_px = params["search_radius_px"]
-				depth_tol_mm = params["depth_tol_mm"]
-				prev_pos = debug.get("pos_history")
+				stages = debug.get("stages", None)
+				if stages is not None:
+					params = stages[-1]["params"]
+					search_radius_px = params["search_radius_px"]
+					depth_tol_mm = params.get("depth_tol_mm", None)
+					pred_depth_mm = params.get("pred_depth_mm", None)
+					tight_banding = params.get("tight_banding", False)
+					depth_band = params.get("depth_band", None)
+					prev_pos = debug.get("pos_history")
 
-				band = ((depth_mm > (ball_depth_mm - depth_tol_mm)) &
-						(depth_mm < (ball_depth_mm + depth_tol_mm))).astype(np.uint8) * 255
+					if tight_banding:
+						center_mm = float(pred_depth_mm) if (pred_depth_mm is not None and pred_depth_mm > 0) else float(ball_depth_mm)
+						band_lo, band_hi = (center_mm - float(depth_tol_mm)), (center_mm + float(depth_tol_mm))
+						band = ((depth_mm > band_lo) & (depth_mm < band_hi)).astype(np.uint8) * 255
+					else:
+						band_lo, band_hi = float(depth_band[0]), float(depth_band[1])
+						band = np.zeros_like(depth_u16, np.uint8)
+						np.putmask(band, ((depth_mm > band_lo) & (depth_mm < band_hi)), 255)
 
-				# Show the raw thresholded mask (binary); convert to BGR so downstream draws still work
-				if mode == "Depth Band":
-					img = cv2.cvtColor(band, cv2.COLOR_GRAY2BGR)
-				elif mode == "Band + Pred":
-					# Stage 2: Search disc at prediction
-					h, w = depth_u16.shape
-					px = int(np.clip(pred[0], 0, w-1))
-					py = int(np.clip(pred[1], 0, h-1))
-					disc = np.zeros_like(band)
-					cv2.circle(disc, (px, py), int(search_radius_px), 255, -1)
-					mask = cv2.bitwise_and(band, disc)
+					band = cv2.morphologyEx(band, cv2.MORPH_OPEN, np.ones((3,3), np.uint8))
 
-					# Show binary mask, then overlay the prediction circle in colour
-					vis = cv2.cvtColor(mask, cv2.COLOR_GRAY2BGR)
+					# Show the raw thresholded mask (binary); convert to BGR so downstream draws still work
+					if mode == "Depth Band":
+						img = cv2.cvtColor(band, cv2.COLOR_GRAY2BGR)
+					elif mode == "Band + Pred":
+						# Stage 2: Search disc at prediction
+						h, w = depth_u16.shape
+						px = int(np.clip(pred[0], 0, w-1))
+						py = int(np.clip(pred[1], 0, h-1))
+						disc = np.zeros_like(band)
+						cv2.circle(disc, (px, py), int(search_radius_px), 255, -1)
+						mask = cv2.bitwise_and(band, disc)
 
-					# choose ring radius (measured first, then calib, then default)
-					ring_r = (m.get("meas_r") or m.get("meas_radius_px") or
-							debug.get("calib_radius_px") or 20)
+						# Show binary mask, then overlay the prediction circle in colour
+						vis = cv2.cvtColor(mask, cv2.COLOR_GRAY2BGR)
 
-					# Draw colourful ring (magenta) + small centre dot (white)
-					# cv2.circle(vis, (px, py), int(search_r_px), (200, 200, 200), 1, lineType=cv2.LINE_AA)  # optional: show search disc edge
-					cv2.circle(vis, (px, py), int(ring_r), (255, 0, 255), 2, lineType=cv2.LINE_AA)
-					# cv2.circle(vis, (px, py), 3, (255, 255, 255), -1, lineType=cv2.LINE_AA)
+						# choose ring radius (measured first, then calib, then default)
+						ring_r = (m.get("meas_r") or m.get("meas_radius_px") or
+								debug.get("calib_radius_px") or 20)
 
-					img = vis
+						# Draw colourful ring (magenta) + small centre dot (white)
+						# cv2.circle(vis, (px, py), int(search_r_px), (200, 200, 200), 1, lineType=cv2.LINE_AA)  # optional: show search disc edge
+						cv2.circle(vis, (px, py), int(ring_r), (255, 0, 255), 2, lineType=cv2.LINE_AA)
+						cv2.circle(vis, (px, py), int(search_radius_px), (0, 255, 0), 2, lineType=cv2.LINE_AA)
+						# cv2.circle(vis, (px, py), 3, (255, 255, 255), -1, lineType=cv2.LINE_AA)
+
+						img = vis
 				
-				elif mode == "Band + Pred + Height":
-					# Stage 2: Search disc at prediction
-					h, w = depth_u16.shape
-					px = int(np.clip(pred[0], 0, w-1))
-					py = int(np.clip(pred[1], 0, h-1))
-					disc = np.zeros_like(band)
-					cv2.circle(disc, (px, py), int(search_radius_px), 255, -1)
-					mask = cv2.bitwise_and(band, disc)
-
-					r_phys_tmp = _expected_ball_radius_px(ball_depth_mm, self.data.intrinsics)
-					r_phys_tmp = float(np.clip(r_phys_tmp, 3.0, 80.0))
-					y_cut = max(0, int(prev_pos[1]) - int(r_phys_tmp))
-					up_gate = np.zeros_like(mask); up_gate[:y_cut, :] = 255
-					mask = cv2.bitwise_and(mask, up_gate)
-
-					# Show binary mask, then overlay the prediction circle in colour
-					vis = cv2.cvtColor(mask, cv2.COLOR_GRAY2BGR)
-
-					# choose ring radius (measured first, then calib, then default)
-					ring_r = (m.get("meas_r") or m.get("meas_radius_px") or
-							debug.get("calib_radius_px") or 20)
-
-					# Draw colourful ring (magenta) + small centre dot (white)
-					# cv2.circle(vis, (px, py), int(search_r_px), (200, 200, 200), 1, lineType=cv2.LINE_AA)  # optional: show search disc edge
-					cv2.circle(vis, (px, py), int(ring_r), (255, 0, 255), 2, lineType=cv2.LINE_AA)
-					# cv2.circle(vis, (px, py), 3, (255, 255, 255), -1, lineType=cv2.LINE_AA)
-
-					img = vis
-
-
+			
 		j0 = 0 if self.accumulate_balls else idx
 		j1 = idx
 		total = max(1, j1 - j0 + 1)
@@ -1015,6 +997,23 @@ class ReviewWizard(QtWidgets.QWidget):
 					cx, cy = project_points_px(np.asarray([p_ball]), self.data.intrinsics)[0]
 					color = (255,220,80, alpha) if is_meas else (180,180,255, alpha)  # measured vs predicted
 					cv2.circle(img, (int(cx), int(cy)), 6, color, 2, lineType=cv2.LINE_AA)
+		
+		if self.chk_draw_balls.isChecked():
+			backfilled = m.get("backfill_added", None)
+			if backfilled is not None:
+				for t, ball in backfilled:
+					print(ball)
+					cx, cy = project_points_px(np.asarray([ball]), self.data.intrinsics)[0]
+					color = (0,255,0)
+					cv2.circle(img, (int(cx), int(cy)), 6, color, 2, lineType=cv2.LINE_AA)
+			rejected = m.get("backfill_reject", None)
+			if rejected is not None:
+				for t, ball in rejected:
+					print(ball)
+					cx, cy = project_points_px(np.asarray([ball]), self.data.intrinsics)[0]
+					color = (0,0,255)
+					cv2.circle(img, (int(cx), int(cy)), 6, color, 2, lineType=cv2.LINE_AA)
+
 
 		# Plane & predicted path overlays on the current frame
 		if self.data.table_plane is not None and self.data.intrinsics is not None:

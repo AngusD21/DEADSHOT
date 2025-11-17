@@ -79,16 +79,32 @@ class Intercept:
     y_mm: float
     t_hit_s: float
     source: str = "tracker"
+    impact_timestamp: float | None = None
 
 class InterceptPublisher:
     def __init__(self, port: int = INTERCEPT_PORT):
         self.sock = _mk_send_sock()
         self.addr = (BIND_ADDR, port)
 
-    def publish(self, x_mm: float, y_mm: float, t_hit_s: float, source: str = "tracker"):
-        obj = {"type":"intercept","ts":time.time(),"x_mm":float(x_mm),"y_mm":float(y_mm),
-               "t_hit_s":float(t_hit_s),"source":source}
-        _send_json(self.sock, self.addr, obj)
+    def publish(self, x_mm: float, y_mm: float, t_hit_s: float, source: str = "tracker", impact_timestamp: float | None = None, **extra,):
+        msg = {
+            "type": "intercept", 
+            "ts": time.time(),
+            "x_mm": float(x_mm),
+            "y_mm": float(y_mm),
+            "t_hit_s": float(t_hit_s),
+            "source": str(source),
+        }
+
+        # Optional precise impact time for FINAL_IMPACT
+        if impact_timestamp is not None:
+            msg["impact_timestamp"] = float(impact_timestamp)
+
+        # Allow future extensibility without crashing
+        for k, v in extra.items():
+            if k not in msg:
+                msg[k] = v
+        _send_json(self.sock, self.addr, msg)
 
 # ===================== Serial sender (same format) =================
 class InterceptSender:
@@ -135,9 +151,14 @@ class InterceptSubscriber:
             msg = _try_recv_json(self.sock)
             if msg and msg.get("type") == "intercept":
                 try:
-                    itc = Intercept(ts=float(msg["ts"]), x_mm=float(msg["x_mm"]),
-                                    y_mm=float(msg["y_mm"]), t_hit_s=float(msg["t_hit_s"]),
-                                    source=str(msg.get("source","tracker")))
+                    itc = Intercept(
+                        ts=float(msg.get("ts", time.time())),
+                        x_mm=float(msg.get("x_mm", 0.0)),
+                        y_mm=float(msg.get("y_mm", 0.0)),
+                        t_hit_s=float(msg.get("t_hit_s", 0.0)),
+                        source=str(msg.get("source", "tracker")),
+                        impact_timestamp=msg.get("impact_timestamp"),
+                    )
                     self.q.put_nowait(itc)
                 except Exception:
                     pass

@@ -41,14 +41,16 @@ class CalibrationWizard(QtWidgets.QWidget):
 		self.drop_px           = []                  # camera-projected centroid pixels
 
 		# Flip flags
-		self.flip_swap_xy  = True
-		self.flip_invert_x = True
-		self.flip_invert_y = True
+		self.flip_swap_xy  = False
+		self.flip_invert_x = False
+		self.flip_invert_y = False
 
-		self.DROP_MIN_DESCENT_MPS      = 0.6   # require ≥0.6 m/s downward
-		self.DROP_MIN_MONO_FRAC        = 0.75  # ≥75% of consecutive height steps descending
-		self.DROP_MAX_HEIGHT_M         = 3.0   # ignore detections >3m above plane (optional)
-		self.DROP_DESCENT_TOLERANCE_M  = 0.01 
+		self.DROP_MIN_DESCENT_MPS      = 0.4   # RELAXED from 0.6
+		self.DROP_MIN_MONO_FRAC        = 0.6   # RELAXED from 0.75
+		self.DROP_MAX_HEIGHT_M         = 2.0
+		self.DROP_DESCENT_TOLERANCE_M  = 0.02  # RELAXED from 0.01
+		self.DROP_MIN_POINTS           = 5
+		self.DEBUG_DROP_VERIFICATION   = True  # NEW: enable debugging
 
 		# --- live plane adjustment state (local u,n,v & yaw about n) ---
 		self._pl_R_base = np.eye(3) 
@@ -179,7 +181,7 @@ class CalibrationWizard(QtWidgets.QWidget):
 		self._samples_item = pg.ScatterPlotItem(size=4, pen=None, brush=pg.mkBrush(255,255,255,70))
 		self.drop_plot.addItem(self._samples_item)
 
-		self._centroids_item = pg.ScatterPlotItem(size=10, pen=pg.mkPen(None), brush=pg.mkBrush(255,0,0,255))
+		self._centroids_item = pg.ScatterPlotItem(size=10, pen=pg.mkPen(None), brush=pg.mkBrush(0,255,0,255))
 		self.drop_plot.addItem(self._centroids_item)
 		self._centroid_labels = []
 
@@ -690,22 +692,23 @@ class CalibrationWizard(QtWidgets.QWidget):
 	# ---------- LIGHTWEIGHT Detection data path ----------
 	@QtCore.pyqtSlot(tuple)
 	def on_detection_data(self, data):
-		"""
-		Receives lightweight detection data: (timestamp, x_mm, y_mm, xyz_cam)
-		This runs the clustering logic WITHOUT heavy image processing
-		"""
 		t, x_mm, y_mm, xyz_cam = data
 		
-		# Store detection
 		if self.plane:
-			Wm = self.plane.width_m * 1000.0
-			Lm = self.plane.length_m * 1000.0
-			if abs(x_mm) < 0.45*Wm and abs(y_mm) < 0.45*Lm:
-				if not (t - self._drop_last_set_ts) < self.DROP_REFRACTORY_S:
-					self._drop_recent.append((t, x_mm, y_mm, xyz_cam))
-					self._maybe_update_active_drop(t, x_mm, y_mm, xyz_cam)
+			Wm, Lm = self.plane.width_m * 1000.0, self.plane.length_m * 1000.0
+			
+			if abs(x_mm) > 0.65*Wm or abs(y_mm) > 0.65*Lm:
+				return
+			
+			if (t - self._drop_last_set_ts) < self.DROP_REFRACTORY_S:
+				return
+			
+			self._drop_recent.append((t, x_mm, y_mm, xyz_cam))
+			self._maybe_update_active_drop(t, x_mm, y_mm, xyz_cam)
 		else:
-			print("No Plane!")
+			if self.DEBUG_DROP_VERIFICATION:
+				print("[DROP] No plane!")
+			return
 
 		# Try to form centroid
 		formed = self._maybe_form_centroid(t)
@@ -759,6 +762,10 @@ class CalibrationWizard(QtWidgets.QWidget):
 			c_raw = _apply_overlays(c_raw, self.worker.intrinsics, self.plane, True, False, self.worker.roi_dict)
 
 			cv2.putText(c_raw, f"DROPS: {len(self._drop_centroids)}",	(8, 18), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (255,255,255), 1, cv2.LINE_AA)
+
+			if len(self._drop_recent) > 0:
+				cur_px = project_points_px(self._drop_recent[-1][-1], self.worker.intrinsics)[0]
+				cv2.circle(c_raw, (int(cur_px[0]), int(cur_px[1])), 5, (0,0,255), 2)
 			
 			for idx, c in enumerate(self._drop_centroids[:4]):
 				x_mm, y_mm = c
@@ -767,7 +774,7 @@ class CalibrationWizard(QtWidgets.QWidget):
 
 			if len(self.drop_px) > 0:
 				for (x, y) in self.drop_px:
-					cv2.circle(c_raw, (int(x), int(y)), 5, (0,0,255), 2)
+					cv2.circle(c_raw, (int(x), int(y)), 5, (0,255,0), 2)
 
 			# Convert back to QImage for AspectImageView
 			self.camLabel.setImage(bgr_np_to_qimage(c_raw))
@@ -816,52 +823,133 @@ class CalibrationWizard(QtWidgets.QWidget):
 			self._refresh_drops_table()
 
 	# ---------- Clustering & publishing ----------
+	def _verify_ballistic_drop(self, points):
+		"""Verify cluster represents a real dropping ball"""
+		result = DropVerificationResult()
+		result.num_points = len(points)
+		
+		if len(points) < self.DROP_MIN_POINTS:
+			result.reason = f"Too few points ({len(points)} < {self.DROP_MIN_POINTS})"
+			return result
+		
+		times = np.array([p[0] for p in points])
+		xyz_world = np.array([p[3] for p in points])
+		result.time_span_s = float(times[-1] - times[0])
+		
+		# Check spatial clustering
+		xy_plane = np.array([[p[1], p[2]] for p in points])
+		centroid_xy = xy_plane.mean(axis=0)
+		distances = np.linalg.norm(xy_plane - centroid_xy, axis=1)
+		result.max_distance_mm = float(distances.max())
+		result.spatial_cluster_ok = result.max_distance_mm <= self.DROP_RADIUS_MM
+		
+		if not result.spatial_cluster_ok:
+			result.reason = f"Spread {result.max_distance_mm:.1f}mm > {self.DROP_RADIUS_MM}mm"
+			if self.DEBUG_DROP_VERIFICATION:
+				print(f"[DROP] {result}")
+			return result
+		
+		if self.plane is None:
+			result.reason = "No plane"
+			return result
+		
+		# Get heights above plane
+		heights = np.array([self._height_above_plane_m(xyz) for xyz in xyz_world])
+		result.max_height_m = float(heights.max())
+		result.height_ok = result.max_height_m <= self.DROP_MAX_HEIGHT_M
+		
+		if not result.height_ok:
+			result.reason = f"Height {result.max_height_m:.2f}m > {self.DROP_MAX_HEIGHT_M}m"
+			if self.DEBUG_DROP_VERIFICATION:
+				print(f"[DROP] {result}")
+			return result
+		
+		# Check monotonic descent
+		# if len(heights) >= 2:
+		# 	descending = sum(1 for i in range(len(heights)-1) 
+		# 	                if heights[i+1] - heights[i] < -self.DROP_DESCENT_TOLERANCE_M)
+		# 	total_steps = len(heights) - 1
+		# 	result.monotonic_fraction = descending / total_steps if total_steps > 0 else 0.0
+		# 	result.has_descent = result.monotonic_fraction >= self.DROP_MIN_MONO_FRAC
+			
+		# 	if not result.has_descent:
+		# 		result.reason = f"Mono {result.monotonic_fraction:.0%} < {self.DROP_MIN_MONO_FRAC:.0%}"
+		# 		if self.DEBUG_DROP_VERIFICATION:
+		# 			print(f"[DROP] {result}")
+		# 			print(f"[DROP]   Heights: {heights}")
+		# 		return result
+		
+		# Check descent rate
+		if result.time_span_s > 1e-6:
+			total_descent = heights[0] - heights[-1]
+			result.avg_descent_mps = total_descent / result.time_span_s
+			
+			if result.avg_descent_mps < self.DROP_MIN_DESCENT_MPS:
+				result.reason = f"Speed {result.avg_descent_mps:.2f} < {self.DROP_MIN_DESCENT_MPS:.2f}m/s"
+				if self.DEBUG_DROP_VERIFICATION:
+					print(f"[DROP] {result}")
+					print(f"[DROP]   H: {heights}, Δt: {result.time_span_s:.3f}s")
+				return result
+		
+		# Success!
+		result.is_valid = True
+		if self.DEBUG_DROP_VERIFICATION:
+			print(f"[DROP] {result}")
+			print(f"[DROP]   Heights: {heights}")
+		return result
 
 	def _maybe_form_centroid(self, now_ts: float):
-		# if we already have an active drop, don't start a new one
 		if self._active_drop is not None:
 			return None
+		if (now_ts - self._drop_last_set_ts) < self.DROP_REFRACTORY_S:
+			return None
+		if len(self._drop_recent) < self.DROP_MIN_POINTS:
+			return None
 
-		# normal gates
-		if (now_ts - self._drop_last_set_ts) < self.DROP_REFRACTORY_S: return None
-		if len(self._drop_recent) < 5: return None
+		last_n = list(self._drop_recent)[-self.DROP_MIN_POINTS:]
+		if (last_n[-1][0] - last_n[0][0]) > self.DROP_TIME_SPAN_S:
+			return None
 
-		last5 = list(self._drop_recent)[-5:]
-		if (last5[-1][0] - last5[0][0]) > self.DROP_TIME_SPAN_S: return None
-
+		# *** NEW: VERIFY BALLISTIC DROP ***
+		verification = self._verify_ballistic_drop(last_n)
+		if not verification.is_valid:
+			if self.DEBUG_DROP_VERIFICATION:
+				print(f"[DROP] Rejected: {verification.reason}")
+			if len(self._drop_recent) > 10:
+				self._drop_recent = deque(list(self._drop_recent)[-5:], maxlen=128)
+			return None
+		
+		if self.DEBUG_DROP_VERIFICATION:
+			print(f"[DROP] ✓ Valid drop!")
+		
+		# Spatial radius check
 		R2 = self.DROP_RADIUS_MM**2
-		for i in range(5):
-			xi, yi = last5[i][1], last5[i][2]
-			for j in range(i+1, 5):
-				dx = xi-last5[j][1]; dy = yi-last5[j][2]
-				if dx*dx + dy*dy > R2: return None
+		for i in range(len(last_n)):
+			xi, yi = last_n[i][1], last_n[i][2]
+			for j in range(i+1, len(last_n)):
+				dx, dy = xi - last_n[j][1], yi - last_n[j][2]
+				if dx*dx + dy*dy > R2:
+					return None
 
-		# plane-XY centroid from those 5
-		cx = sum(p[1] for p in last5) / 5.0
-		cy = sum(p[2] for p in last5) / 5.0
+		cx = sum(p[1] for p in last_n) / len(last_n)
+		cy = sum(p[2] for p in last_n) / len(last_n)
+		cw = np.mean([np.asarray(p[3], float) for p in last_n], axis=0)
 
-		# world centroid from those 5
-		cw = np.mean([np.asarray(p[3], float) for p in last5], axis=0)
-
-		# start an active drop (append or replace-nearest if you're at capacity)
 		if len(self._drop_centroids) < self.DROP_MAX_CLUSTERS:
 			idx = len(self._drop_centroids)
 			self._drop_centroids.append((cx, cy))
 			self._drop_centroids_world.append(cw)
-		# else:
-		# 	d2 = [(cx-u)**2 + (cy-v)**2 for (u,v) in self._drop_centroids]
-		# 	idx = int(np.argmin(d2))
-		# 	self._drop_centroids[idx] = (cx, cy)
-		# 	self._drop_centroids_world[idx] = cw
-
 			self._active_drop = {
 				"idx": idx, "t_start": now_ts, "t_last": now_ts,
-				"count": 5, "sum_world": cw*5.0, "cx": cx, "cy": cy
+				"count": len(last_n), "sum_world": cw * len(last_n), 
+				"cx": cx, "cy": cy
 			}
+			if self.DEBUG_DROP_VERIFICATION:
+				print(f"[DROP] Drop #{idx+1} at ({cx:.1f}, {cy:.1f})")
 
-		self._drop_recent.clear()     # we manage updates via _active_drop now
+		self._drop_recent.clear()
 		return (cx, cy)
-
+	
 	def _maybe_update_active_drop(self, t, x_mm, y_mm, xyz_world):
 		ad = self._active_drop
 		if ad is None:
@@ -1104,3 +1192,22 @@ class CalibrationWizard(QtWidgets.QWidget):
 		self._update_errors_panel()
 		self._refresh_drops_table()
 
+class DropVerificationResult:
+	"""Stores detailed verification results for debugging"""
+	def __init__(self):
+		self.is_valid = False
+		self.reason = ""
+		self.num_points = 0
+		self.time_span_s = 0.0
+		self.spatial_cluster_ok = False
+		self.max_distance_mm = 0.0
+		self.has_descent = False
+		self.avg_descent_mps = 0.0
+		self.monotonic_fraction = 0.0
+		self.max_height_m = 0.0
+		self.height_ok = False
+		
+	def __str__(self):
+		if self.is_valid:
+			return f"✓ VALID: {self.num_points}pts, {self.time_span_s:.3f}s, {self.avg_descent_mps:.2f}m/s, mono={self.monotonic_fraction:.0%}"
+		return f"✗ {self.reason}"

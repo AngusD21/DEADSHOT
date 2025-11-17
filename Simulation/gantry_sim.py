@@ -63,9 +63,9 @@ FRAME_MARGIN = 120.0
 GEAR_RADIUS_MM = 22.0
 IDLER_RADIUS_MM = 10.0
 
-MAX_V_NORMAL = 300.0
-MAX_A_NORMAL = 1500.0
-MAX_A_FAST   = 4000.0
+MAX_V_NORMAL = 1200.0
+MAX_A_NORMAL = 2000.0
+MAX_A_FAST   = 2000.0
 DECEL_A_SLOW = 250.0
 
 IDLE_TIMEOUT_S = 1.0
@@ -135,7 +135,7 @@ class GantrySim:
 		self.X_MAX, self.Y_MAX, self.MARGIN = load_scene_config()
 		self.state = State(x=self.X_MAX/2.0, y=self.Y_MAX/2.0, mode=MODE_IDLE)
 		self.target = [self.state.x, self.state.y]
-		self.lock = threading.Lock()
+		self.lock = threading.RLock()
 		self.cmd_q = queue.Queue()
 		self.last_cmd_time = time.time()
 		self.last_status_time = 0.0
@@ -564,11 +564,12 @@ class GantrySim:
 				self._last_mode_sent = None
 		print("[HW] Disconnected")
 
-
 	def clear_received_intercepts(self):
 		"""Clear all received intercept predictions from visualization"""
 		with self.lock:
 			self.received_intercepts.clear()
+			self.intercept_feedback = None
+			self.feedback_display_until = 0.0
 		print("[SIM] Cleared all received intercept predictions")
 
 	def check_interception_success(self, impact_x, impact_y, impact_time):
@@ -884,12 +885,20 @@ class GantrySim:
 			itc = self.itc_sub.try_get()
 			if itc:
 				# Check if this is a final impact message
-				if itc.source == "FINAL_IMPACT":
+				if itc.source == "IDLE":
+					self.state.mode = MODE_IDLE
+
+					# clear any previous intercept feedback / history overlays
+					# self.intercept_feedback = None
+					# self.feedback_display_until = 0.0
+					# self.received_intercepts.clear()
+					return
+				elif itc.source == "FINAL_IMPACT":
 					# Process final impact for success/failure feedback
 					impact_time = getattr(itc, 'impact_timestamp', now)
 					feedback = self.check_interception_success(itc.x_mm, itc.y_mm, impact_time)
 					self.intercept_feedback = feedback
-					self.feedback_display_until = now + 10.0  # Display for 10 seconds
+					self.feedback_display_until = now + 4.0  # Display for 10 seconds
 					
 					# Print detailed feedback
 					if feedback['success']:
@@ -902,9 +911,6 @@ class GantrySim:
 						print(f"  Distance from center: {feedback['distance']:.1f}mm (needed < {feedback['catch_radius']:.1f}mm)")
 						print(f"  Response time: {feedback['response_time']:.3f}s")
 						print(f"  Travel distance: {feedback['travel_distance']:.1f}mm")
-					
-					# Clear the prediction intercepts after final impact
-					self.received_intercepts.clear()
 					
 				else:
 					# Regular prediction intercept
@@ -922,7 +928,15 @@ class GantrySim:
 					
 					# Recompute plan using the shared planner and time-align to intercept
 					# (arrive at intercept after itc.t_hit_s seconds from now)
-					self.plan_smart(itc.x_mm, itc.y_mm, 0.0, 0.0, t_hit_s=itc.t_hit_s)
+					# self.plan_smart(itc.x_mm, itc.y_mm, 0.0, 0.0, t_hit_s=itc.t_hit_s)
+					x = float(itc.x_mm); y = float(itc.y_mm)
+					self.target[0] = clamp(x, 0.0, self.X_MAX)
+					self.target[1] = clamp(y, 0.0, self.Y_MAX)
+					self.state.mode = MODE_TARGET
+					try:
+						self.prev_targets.append( (self.target[0], self.target[1], time.time()) )
+					except Exception:
+						pass
 					
 					# Check if carriage is in catch zone
 					dist = math.hypot(itc.x_mm - self.state.x, itc.y_mm - self.state.y)
@@ -954,7 +968,20 @@ class GantrySim:
 		if (self.authority == "SIM" and self.send_arduino and self.hw and (now - self._last_hw_tx) >= self._hw_min_period):
 
 			if self.hw:
-				self.hw.poll_print(1)
+				try:
+					self.hw.poll_print(1)
+				except Exception as e:
+					# Port likely in use by another process (e.g., Main UI)
+					print(f"[SIM] Hardware poll failed (port may be in use): {e}")
+					print("[SIM] Auto-disconnecting to prevent GUI freeze...")
+					# Auto-disconnect to prevent continuous freezing
+					try:
+						self.disconnect_hw()
+					except Exception:
+						pass
+					self.send_arduino = False
+					self.hw_status = "Disconnected (port conflict)"
+					return  # Skip rest of hardware commands this frame
 
 			if self._last_mode_sent is None:
 				for line in [
@@ -967,7 +994,7 @@ class GantrySim:
 					"P,ASSUME_C,1",
 				]:
 					self._hw_send(line, force=True)
-					time.sleep(0.1)
+					# time.sleep(0.1)
 
 			m = self.state.mode
 			tx, ty = self.target
@@ -1495,7 +1522,7 @@ def build_sim_canvas(sim: GantrySim, get_smart_vx, get_smart_vy, get_show_trace,
 	# ax_speed.grid(True, alpha=0.25)
 
 	# keep handles to marker lines/labels to clear on rebuild
-	speed_markers = {"vmax": None, "vint": None, "tint_line": None, "tint_lbl": None, "vmax_txt": None, "vint_txt": None}
+	speed_markers = {"vmax": None, "vint": None, "tint_line": None, "tint_lbl": None, "vmax_txt": None, "vint_txt": None, "timp_line": None}
 
 	def clear_markers():
 		for k, obj in list(speed_markers.items()):
@@ -1552,7 +1579,22 @@ def build_sim_canvas(sim: GantrySim, get_smart_vx, get_smart_vy, get_show_trace,
 		speed_markers["tint_line"] = ax_speed.axvline(T_int, color='gray', ls=':', lw=1.2, zorder=2)
 		speed_markers["tint_lbl"]  = ax_speed.text(T_int, 0.02, f"t_int = {T_int:.2f}s",
 			transform=ax_speed.get_xaxis_transform(), ha='center', va='bottom',
-			fontsize=9, fontweight='bold', color='black')
+			fontsize=9, fontweight='bold', color='white')
+
+		if sim.intercept_feedback is not None:
+			ts, vs = zip(*sim.hist)
+			ts = np.array(ts)
+			t0 = ts[0]
+			ts_rel = ts - t0
+			vs = np.array(vs)
+			t_imp = sim.intercept_feedback.get("impact_time", None)
+			if t_imp is not None:
+				t_rel = max(0.0, t_imp - t0)
+				imp_line = ax_speed.axvline(t_rel, color='cyan', ls='--', lw=1.5, zorder=3)
+				speed_markers["timp_line"] = imp_line
+			
+			print(f"[SIM] Impact line at T_int={T_int:.3f}s, "
+			f"speed ts range={ts_rel[0]:.3f}..{ts_rel[-1]:.3f}")
 		
 	def ensure_dotted(lc):
 		lc.set_linestyle((0, (1, 6)))
@@ -1825,18 +1867,33 @@ def build_sim_canvas(sim: GantrySim, get_smart_vx, get_smart_vy, get_show_trace,
 				# Extract x, y coordinates
 				xs_itc = [itc['x'] for itc in intercepts]
 				ys_itc = [itc['y'] for itc in intercepts]
+				ts = [r['ts'] for r in sim.received_intercepts]
 				
 				# Create fading alpha based on age (newer = more opaque)
+				t_min = min(ts)
+				t_max = max(ts)
+				span = max(t_max - t_min, 1e-6)
 				num_intercepts = len(intercepts)
-				alphas = np.linspace(0.2, 0.8, num_intercepts)
+				alphas = np.linspace(0.1, 0.8, num_intercepts)
+				base_rgba = np.array(mcolors.to_rgba("red"))
+				sizes = np.linspace(30, 60, num_intercepts)
+				colors = []
+
+				for t in ts:
+					age_norm = (t - t_min) / span  # 0 = oldest, 1 = newest
+					alpha = 0.25 + 0.55 * age_norm     # older = more transparent
+					c = base_rgba.copy()
+					c[3] = alpha
+					colors.append(c)
+				if colors:
+					colors[-1] = np.array(mcolors.to_rgba("yellow"))
+					colors[-1][3] = 1.0          # fully opaque
+					sizes[-1] = sizes[-1] * 1.8  # much larger
 				
 				# Update scatter plot with fading effect
 				received_intercepts_scatter.set_offsets(np.column_stack([xs_itc, ys_itc]))
-				received_intercepts_scatter.set_alpha(alphas[-1])  # Use last alpha for most recent
-				
-				# Create size gradient (newer = larger)
-				sizes = np.linspace(30, 60, num_intercepts)
 				received_intercepts_scatter.set_sizes(sizes)
+				received_intercepts_scatter.set_facecolors(colors)
 			else:
 				received_intercepts_scatter.set_offsets(np.empty((0, 2)))
 		else:
@@ -1876,6 +1933,11 @@ def build_sim_canvas(sim: GantrySim, get_smart_vx, get_smart_vy, get_show_trace,
 				update_plot.feedback_rect.set_facecolor(overlay_color)
 				update_plot.feedback_rect.set_visible(True)
 			
+			# Short one-liner for the badge
+			short_text = (
+				f"{feedback['success']}: {feedback['catch_type']} "
+				f"({feedback['distance']:.1f} mm off, {feedback['overlap_pct']:.0f}% overlap)"
+			)
 			# Build feedback text
 			if feedback['success']:
 				feedback_text = f"INTERCEPTION SUCCESS - {feedback['catch_type']}\n"
@@ -1892,17 +1954,22 @@ def build_sim_canvas(sim: GantrySim, get_smart_vx, get_smart_vy, get_show_trace,
 				feedback_text += f"Travel distance: {feedback['travel_distance']:.1f}mm"
 				text_color = 'red'
 			
-			# Draw feedback text
+			expanded = getattr(update_plot, "feedback_expanded", False)
+			text_to_show = feedback_text if expanded else short_text
+
 			if not hasattr(update_plot, "feedback_text"):
+				# Small badge at top-left of the main axes
 				update_plot.feedback_text = ax.text(
-					sim.X_MAX / 2, sim.Y_MAX / 2, feedback_text,
-					ha='center', va='center', fontsize=16, weight='bold',
-					color=text_color, zorder=101,
-					bbox=dict(boxstyle='round,pad=1', facecolor='black', alpha=0.8)
+					0.02, 0.98, text_to_show,
+					transform=ax.transAxes,
+					ha="left", va="top",
+					color="white",
+					bbox=dict(boxstyle="round,pad=0.3", facecolor="black", alpha=0.7),
+					fontsize=8,
+					zorder=20,
 				)
 			else:
-				update_plot.feedback_text.set_text(feedback_text)
-				update_plot.feedback_text.set_color(text_color)
+				update_plot.feedback_text.set_text(text_to_show)
 				update_plot.feedback_text.set_visible(True)
 			
 			# Draw cup circle and impact point
@@ -1937,6 +2004,25 @@ def build_sim_canvas(sim: GantrySim, get_smart_vx, get_smart_vy, get_show_trace,
 				update_plot.cup_circle.set_visible(False)
 			if hasattr(update_plot, "impact_marker"):
 				update_plot.impact_marker.set_visible(False)
+
+		def _on_click(event):
+			# Only care about clicks inside the main axes
+			if event.inaxes is not ax:
+				return
+			if sim.intercept_feedback is None:
+				return
+			if not (sim.feedback_display_until and time.time() <= sim.feedback_display_until):
+				return
+			if event.xdata is None or event.ydata is None:
+				return
+
+			# Rough hitbox around where the badge lives (top-left quadrant)
+			if event.xdata < sim.X_MAX * 0.5 and event.ydata > sim.Y_MAX * 0.5:
+				update_plot.feedback_expanded = not getattr(update_plot, "feedback_expanded", False)
+				# force an immediate redraw so text updates
+				fig.canvas.draw_idle()
+
+		fig.canvas.mpl_connect("button_press_event", _on_click)
 
 		return ()
 
@@ -2028,7 +2114,17 @@ def run_control_panel(sim: GantrySim):
 	chk_send.setChecked(bool(getattr(sim, "send_arduino", False)))
 	def on_send_toggled(v):
 		with sim.lock:
-			sim.send_arduino = bool(v)
+			enabled = bool(v)
+			sim.send_arduino = enabled
+    
+		if not enabled and sim.hw is not None:
+			print("[SIM] Disabling Arduino output - closing hardware connection...")
+			try:
+				sim.disconnect_hw()
+				print("[SIM] Hardware disconnected successfully")
+			except Exception as e:
+				print(f"[SIM] Error closing hardware: {e}")	
+			
 	chk_send.toggled.connect(on_send_toggled)
 
 	# Title
@@ -2188,7 +2284,7 @@ def run_control_panel(sim: GantrySim):
 		row_vis.addStretch(1)
 		c_geo.addLayout(row_vis)
 
-		btn_clear_targets = QtWidgets.QPushButton("Clear mirror targets")
+		btn_clear_targets = QtWidgets.QPushButton("Clear Mirror Targets")
 		def _clear_prev_targets():
 			with sim.lock:
 				sim.prev_targets.clear()

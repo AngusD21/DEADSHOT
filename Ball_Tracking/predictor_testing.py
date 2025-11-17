@@ -205,7 +205,6 @@ class PredictorTestTab(QtWidgets.QWidget):
 					self._clear_ball_visualization()
 			if hasattr(self, 'controls_panel') and hasattr(self.controls_panel, 'chk_show_recorded'):
 				if self.controls_panel.chk_show_recorded.isChecked():
-					print('2')
 					self._draw_recorded_intercept()
 	
 	def _world_to_uv(self, p_world):
@@ -382,8 +381,6 @@ class PredictorTestTab(QtWidgets.QWidget):
 		P_w = P[m8]
 		brushes = None
 
-		print('3')
-
 		if pl is not None and P_w is not None and P_w.size:
 			D = P_w - pl.p0[None, :]
 			UVN = D @ pl.R_w
@@ -411,9 +408,7 @@ class PredictorTestTab(QtWidgets.QWidget):
 				brushes.append(uniq[key])
 
 			self.sp_uv.setData(U, V, brush=brushes, pen=None, size=3)
-			print('Drew points')
 		else:
-			print('didnt')
 			for it in (self.sp_uv):
 				it.setData([], [])
 	

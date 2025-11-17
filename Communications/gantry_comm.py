@@ -4,7 +4,7 @@ import time, threading, queue, serial
 
 class Gantry:
     def __init__(self, port: str, baud: int = 115200,
-                 timeout: float = 0.05, write_timeout: float = 0.1):
+                 timeout: float = 0.02, write_timeout: float = 0.01):
         # Non-blocking-ish open: short read+write timeouts
         self.ser = serial.Serial(
             port, baud,
@@ -172,13 +172,26 @@ class Gantry:
     
     def poll_print(self, max_lines: int = 20):
         """Drain and print any pending serial lines from the Arduino (non-blocking)."""
+        if not self.ser or not self.ser.is_open:
+            return []
+        
+        lines = []
         for _ in range(max_lines):
             try:
-                raw = self.ser.readline()  # timeout=0 or very small
+                # Only read if data is waiting (truly non-blocking)
+                if self.ser.in_waiting == 0:
+                    break
+                raw = self.ser.readline()
             except Exception:
                 break
+            
             if not raw:
                 break
-            line = raw.decode("ascii", "ignore").strip()
-            if line:
-                print(f"[HW RX] {line}")
+            
+            try:
+                line = raw.decode("ascii", "ignore").strip()
+                if line:
+                    lines.append(line)
+            except Exception:
+                pass
+        return lines

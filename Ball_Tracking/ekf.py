@@ -597,6 +597,7 @@ class BallisticLSQ:
 
         self.x[:3] = p0 + v0 * t_rel + 0.5 * self.g * t_rel**2
         self.x[3:] = v0 + self.g * t_rel
+        # print('successful predict')
         return self.x.copy(), self.P.copy()
 
     def update_xyz(self, z_xyz: np.ndarray, t_abs: float = None):
