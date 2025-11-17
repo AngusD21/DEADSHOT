@@ -1,0 +1,50 @@
+{
+	"LSQ": {
+		"name": "Least Squares",
+		"color": [255, 0, 0],
+		"enabled": true,
+		"params": {
+			"gate_alpha": {"default": 0.0},
+			"R_xyz_0": {"default": 0.001},
+			"R_xyz_1": {"default": 0.001},
+			"R_xyz_2": {"default": 0.001},
+			"halflife_t": {"default": 0.15, "min": 0.0, "max": 0.3}
+		}
+	},
+	"KF": {
+		"name": "Kalman Filter (Linear Drag)",
+		"color": [0, 0, 255],
+		"enabled": true,
+		"params": {
+			"gamma":   {"default": -1.0},
+			"Q_pos":   {"default": 1e-4,   "min": 1e-6, "max": 0.2},
+			"Q_vel":   {"default": 2,    "min": 1e-4, "max": 3},
+			"R_xyz_0": {"default": 0.001,   "min": 1e-6, "max": 0.2},
+			"R_xyz_1": {"default": 0.001,   "min": 1e-6, "max": 0.2},
+			"R_xyz_2": {"default": 0.001,   "min": 1e-6, "max": 0.2}
+		}
+	},
+	"EKF": {
+		"name": "Extended Kalman Filter (Non-Linear Drag)",
+		"color": [255,165,0],
+		"enabled": true,
+		"params": {
+			"beta_drag": {"default": 0.0355, "min": 0.0,  "max": 0.1},
+			"Q_pos":     {"default": 1e-4,   "min": 1e-6, "max": 0.1},
+			"Q_vel":     {"default": 5e-2,   "min": 1e-4, "max": 0.1},
+			"R_xyz_0":   {"default": 3e-4,   "min": 1e-6, "max": 0.1},
+			"R_xyz_1":   {"default": 3e-4,   "min": 1e-6, "max": 0.1},
+			"R_xyz_2":   {"default": 3e-3,   "min": 1e-6, "max": 0.1}
+		}
+	},
+	"PolyFit": {
+		"name": "Polynomial Fit",
+		"color": [255, 0, 255],
+		"enabled": true,
+		"params": {
+			"R_xyz_0": {"default": 5e-4, "min": 1e-6, "max": 1.0},
+			"R_xyz_1": {"default": 5e-4, "min": 1e-6, "max": 1.0},
+			"R_xyz_2": {"default": 1e-3, "min": 1e-6, "max": 1.0}
+		}
+	}
+}

@@ -13,6 +13,7 @@ import cv2
 from PyQt5 import QtCore, QtGui, QtWidgets
 import pyrealsense2 as rs
 import pyqtgraph as pg
+from PyQt5 import QtMultimedia
 
 from Ball_Tracking.calibration_wizard import CalibrationWizard
 from Ball_Tracking.ekf import KalmanFilter3D, EKF3DDrag, BallisticLSQ, SimpleBallisticPolyfit
@@ -28,9 +29,6 @@ SEND_TO_ARDUINO_DEFAULT = False
 SERIAL_PORT = "COM3"
 SERIAL_BAUD = 115200
 
-# Catch plane (n·p + d = 0)
-BETA_DRAG = 0.02
-
 # Detection
 DEPTH_TOLERANCE_MM = 15
 INIT_MIN_RADIUS_PX = 5
@@ -38,26 +36,6 @@ INIT_SEARCH_CIRCLE_PX = 70
 SEARCH_RADIUS_PX = 30
 
 PINGPONG_RADIUS_MM = 20.0  # 40mm diameter
-PINGPONG_RADIUS_TOLERANCE = 0.3  # 30% tolerance
-MIN_UPWARD_VELOCITY = 0.1  # m/s minimum upward velocity
-MAX_DETECTION_DISTANCE_MM = 100  # Maximum distance between consecutive detections
-RADIUS_CONSISTENCY_THRESHOLD = 0.2  # 20% variation allowed in radius between frames
-
-# # EKF tuning
-# EKF_DT = 1/90.0
-# Q_POS       = 1e-4
-
-# # If no-drag undershoots:
-# Q_VEL = 5e-2   # Increase - let velocity adapt faster
-# # If predictions are jittery:
-# Q_VEL = 1e-2   # Decrease - smoother predictions
-# R_XYZ       = (3e-4, 3e-4, 3e-3) 
-# #If filter is too slow to respond:
-# R_XYZ = (1e-4, 1e-4, 5e-4)  # Trust measurements more
-# #If filter is too jittery:
-# # R_XYZ = (5e-4, 5e-4, 2e-3)  # Trust measurements less
-
-# GATE_ALPHA  = None 
 
 # IPC rate limit - OPtimisED FOR SPARSE UPDATES
 IPC_MIN_PERIOD_S = 0.05  # 20Hz max during descent (was 30Hz always)
@@ -83,6 +61,31 @@ _PRED_KEY_MAP = {
     "kf_linear": "KF",
     "ekf_quadratic": "EKF",
 }
+
+def _load_predictor_configs():
+	"""Load predictor_hyperparameters.json and seed global gating from LSQ."""
+	global _PREDICTOR_CONFIGS, GATE_ALPHA
+	cfg_path = os.path.join(os.path.dirname(__file__), "predictor_hyperparameters.json")
+	try:
+		with open(cfg_path, "r", encoding="utf-8") as f:
+			_PREDICTOR_CONFIGS = json.load(f)
+	except Exception as e:
+		print(f"[PRED] Failed to load predictor_hyperparameters.json: {e}")
+		_PREDICTOR_CONFIGS = {}
+
+	# Optionally seed GATE_ALPHA from LSQ config
+	try:
+		lsq_params = _PREDICTOR_CONFIGS.get("LSQ", {}).get("params", {})
+		ga = lsq_params.get("gate_alpha")
+		if isinstance(ga, dict):
+			ga_val = ga.get("value", ga.get("default"))
+		else:
+			ga_val = ga
+		if ga_val is not None:
+			GATE_ALPHA = float(ga_val)
+	except Exception:
+		pass
+
 
 # ============================================================
 
@@ -646,7 +649,6 @@ class CameraWorker(QtCore.QThread):
 			return True
 
 		return False
-
 
 
 	# ---------- Main loop ----------
@@ -1280,7 +1282,6 @@ class CameraWorker(QtCore.QThread):
 									source="FINAL_IMPACT",
 									impact_timestamp=intercept_time
 								)
-								print('CHECK 2')
 								self.event.emit(f"Final impact at ({x_mm:.1f}, {y_mm:.1f})")
 							except Exception as e:
 								self.event.emit(f"[IPC] final impact publish failed: {e}")
@@ -1441,11 +1442,11 @@ class CameraWorker(QtCore.QThread):
 			)
 
 			if self.plane is not None:
-				try:
-					self.review.set_table_plane(self.plane, self.roi_dict, self.detector_mode)
-				except Exception as e:
-					print(e)
-					pass
+				# try:
+				self.review.set_table_plane(self.plane, self.roi_dict, self.detector_mode)
+				# except Exception as e:
+				# 	print(e)
+				# 	pass
 
 			try:
 				# Depth <-> Disparity transforms
@@ -2238,8 +2239,8 @@ class MainWindow(QtWidgets.QMainWindow):
 		if os.path.exists(B_LOGO_PATH):
 			self.setWindowIcon(QtGui.QIcon(B_LOGO_PATH))
 
-		app = QtWidgets.QApplication.instance() or QtWidgets.QApplication([])
-		apply_dark_theme(app)
+		# app = QtWidgets.QApplication.instance()
+		# apply_dark_theme(app)
 
 		# Stacked central content: video label (main) vs plane setup
 		self.stack = QtWidgets.QStackedWidget()
@@ -2639,7 +2640,19 @@ class MainWindow(QtWidgets.QMainWindow):
 		self.SEARCH_CARD = QtGui.QPixmap(SEARCH_IM)
 
 		# Start worker
+		# Cards / placeholder images
+		self.SEARCH_CARD = QtGui.QPixmap(SEARCH_IM)
+
+		# Initialise splash (overlay)
+		self._init_startup_splash()
 		self.worker.start()
+		self._splash_started = False
+
+	def showEvent(self, event):
+		super().showEvent(event)
+		if not getattr(self, "_splash_started", False):
+			self._splash_started = True
+			self._start_splash()
 
 	def closeEvent(self, e):
 		self.set_sliders_json()
@@ -2732,11 +2745,7 @@ class MainWindow(QtWidgets.QMainWindow):
 			self.worker.flip_swap_xy  = plane_modifiers.get("swap_xy", False)
 			self.worker.flip_invert_x = plane_modifiers.get("invert_x", False)
 			self.worker.flip_invert_y = plane_modifiers.get("invert_y", False)
-			print(self.worker.flip_swap_xy,
-			self.worker.flip_invert_x,
-			self.worker.flip_invert_y)
 		
-		# print('sent')
 		self.worker.update_sim_ui(self.worker.flip_swap_xy, self.worker.flip_invert_x, self.worker.flip_invert_y)
 		# self.worker.set_send_arduino(self.worker.send_to_arduino)
 
@@ -2907,11 +2916,6 @@ class MainWindow(QtWidgets.QMainWindow):
 
 		self.worker.depth_band = [min(lo, hi), max(lo, hi)]
 
-		try:
-			self.worker.requestRepaint()
-		except Exception:
-			pass
-
 	
 	def _open_gantry_wizard(self):
 		self.on_event("Launching Gantry Wizard…")
@@ -3032,41 +3036,110 @@ class MainWindow(QtWidgets.QMainWindow):
 				"border: 1px solid #440000; "
 				"}"
 			)
-	
-def _load_predictor_configs():
-    """Load predictor_hyperparameters.json and seed global gating from LSQ."""
-    global _PREDICTOR_CONFIGS, GATE_ALPHA
-    cfg_path = os.path.join(os.path.dirname(__file__), "predictor_hyperparameters.json")
-    try:
-        with open(cfg_path, "r", encoding="utf-8") as f:
-            _PREDICTOR_CONFIGS = json.load(f)
-    except Exception as e:
-        print(f"[PRED] Failed to load predictor_hyperparameters.json: {e}")
-        _PREDICTOR_CONFIGS = {}
 
-    # Optionally seed GATE_ALPHA from LSQ config
-    try:
-        lsq_params = _PREDICTOR_CONFIGS.get("LSQ", {}).get("params", {})
-        ga = lsq_params.get("gate_alpha")
-        if isinstance(ga, dict):
-            ga_val = ga.get("value", ga.get("default"))
-        else:
-            ga_val = ga
-        if ga_val is not None:
-            GATE_ALPHA = float(ga_val)
-    except Exception:
-        pass
+	def _start_splash(self):
+		"""Show and start the fade animation once the window has a real size."""
+		if not hasattr(self, "_splash"):
+			return
+
+		# Cover the whole window
+		self._splash.setGeometry(self.rect())
+		self._splash.show()
+		self._splash.raise_()
+
+		if hasattr(self, "_logo_effect"):
+			self._logo_effect.setOpacity(0.0)
+
+		if self._splash_sound is not None:
+			self._splash_sound.play()
+
+		self._splash_anim.start()
 
 
+	def _init_startup_splash(self):
+		"""Create a full-window overlay that shows the logo with a fade-in/fade-out."""
+		# Full-window child
+		self._splash = QtWidgets.QWidget(self)
+		self._splash.setAttribute(QtCore.Qt.WA_StyledBackground, True)
+		self._splash.setStyleSheet("background-color: black;")
+		self._splash.setAutoFillBackground(True)
+		self._splash.hide()  # shown when we actually start the animation
 
+		layout = QtWidgets.QVBoxLayout(self._splash)
+		layout.setContentsMargins(0, 0, 0, 0)
+		layout.setAlignment(QtCore.Qt.AlignCenter)
+
+		self._splash_logo = QtWidgets.QLabel(self._splash)
+		self._splash_logo.setAlignment(QtCore.Qt.AlignCenter)
+
+		# Use white logo if available, fall back to colour
+		logo_path = W_LOGO_PATH if os.path.exists(W_LOGO_PATH) else B_LOGO_PATH
+		if os.path.exists(logo_path):
+			pm = QtGui.QPixmap(logo_path)
+			pm = pm.scaled(400, 400, QtCore.Qt.KeepAspectRatio, QtCore.Qt.SmoothTransformation)
+			self._splash_logo.setPixmap(pm)
+		else:
+			self._splash_logo.setText("DEADSHOT")
+			self._splash_logo.setStyleSheet("color: white; font-size: 32px;")
+
+		layout.addWidget(self._splash_logo)
+
+		# Only fade the logo, not the whole overlay
+		self._logo_effect = QtWidgets.QGraphicsOpacityEffect(self._splash_logo)
+		self._splash_logo.setGraphicsEffect(self._logo_effect)
+		self._logo_effect.setOpacity(0.0)  # logo starts invisible
+
+		# Animation: 1s fade-in, 1s hold, 1s fade-out (≈3 seconds total)
+		self._splash_anim = QtCore.QSequentialAnimationGroup(self)
+
+		fade_in_logo = QtCore.QPropertyAnimation(self._logo_effect, b"opacity", self)
+		fade_in_logo.setDuration(2000)
+		fade_in_logo.setStartValue(0.0)
+		fade_in_logo.setEndValue(1.0)
+
+		pause = QtCore.QPauseAnimation(1000, self)
+
+		fade_out_logo = QtCore.QPropertyAnimation(self._logo_effect, b"opacity", self)
+		fade_out_logo.setDuration(1500)
+		fade_out_logo.setStartValue(1.0)
+		fade_out_logo.setEndValue(0.0)
+
+		self._splash_anim.addAnimation(fade_in_logo)
+		self._splash_anim.addAnimation(pause)
+		self._splash_anim.addAnimation(fade_out_logo)
+		self._splash_anim.finished.connect(self._splash.hide)
+
+		self._splash_sound = None
+		try:		
+			sound_path = os.path.join("Assets", "SFX_trimmed.wav") 
+			if os.path.exists(sound_path):
+				self._splash_sound = QtMultimedia.QSoundEffect(self)
+				self._splash_sound.setSource(QtCore.QUrl.fromLocalFile(sound_path))
+				self._splash_sound.setVolume(0.9)
+		except Exception:
+			self._splash_sound = None
 
 
 def main():
-	app = QtWidgets.QApplication(sys.argv)
-	win = MainWindow()
-	win.resize(1200, 700)
-	win.show()
-	sys.exit(app.exec_())
+    app = QtWidgets.QApplication(sys.argv)
+    apply_dark_theme(app)
+    
+    # Force black background at app level
+    app_palette = app.palette()
+    app_palette.setColor(QtGui.QPalette.Window, QtGui.QColor(0, 0, 0))
+    app_palette.setColor(QtGui.QPalette.Base, QtGui.QColor(0, 0, 0))
+    app.setPalette(app_palette)
+    
+    win = MainWindow()
+    win.resize(1200, 700)
+    
+    # DON'T show yet - let it render once while hidden
+    win.hide()
+    app.processEvents()  # Force processing of paint events
+    
+    # Now show it
+    win.show()
+    sys.exit(app.exec_())
 
 
 if __name__ == "__main__":

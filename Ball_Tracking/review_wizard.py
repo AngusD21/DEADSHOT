@@ -221,7 +221,6 @@ class ReviewCapture:
 			json.dump(_json_clean(self.meta), f, indent=2)
 
 		print(f"[REVIEW] Saved {len(self.frames)} frames ({self.detected_frame_count} detected) to {sess_dir}")
-		print(f"[REVIEW] Metadata saved to {meta_path}")
 
 		# Reset capture
 		self.active = False
@@ -592,9 +591,7 @@ class ReviewWizard(QtWidgets.QWidget):
 		if self.data.depth_frames is not None:
 			self.cap = None
 			total = int(self.data.depth_frames.shape[0])
-			print(f"[Review] Using depth-frames playback. ({total} frames)")
 		else:
-			print("[Review] Failed to load depth pack.")
 			return False
 
 		# Scrubber range + time label
@@ -665,7 +662,6 @@ class ReviewWizard(QtWidgets.QWidget):
 			print(f"[Review] Empty depth pack: shape={arr.shape}")
 			return None
 
-		print(f"[Review] Depth pack OK: shape={arr.shape}, dtype={arr.dtype}")
 		return arr
 	
 	def _frame_meta(self, idx: int) -> dict:
@@ -698,7 +694,7 @@ class ReviewWizard(QtWidgets.QWidget):
 			if not latest:
 				print("[Review] No captures found.")
 				return False
-			print(f"[Review] Auto-loading latest capture: {latest}")
+			# print(f"[Review] Auto-loading latest capture: {latest}")
 			self._load_session_dir(str(latest))
 			return True
 		except Exception as e:
@@ -1002,14 +998,12 @@ class ReviewWizard(QtWidgets.QWidget):
 			backfilled = m.get("backfill_added", None)
 			if backfilled is not None:
 				for t, ball in backfilled:
-					print(ball)
 					cx, cy = project_points_px(np.asarray([ball]), self.data.intrinsics)[0]
 					color = (0,255,0)
 					cv2.circle(img, (int(cx), int(cy)), 6, color, 2, lineType=cv2.LINE_AA)
 			rejected = m.get("backfill_reject", None)
 			if rejected is not None:
 				for t, ball in rejected:
-					print(ball)
 					cx, cy = project_points_px(np.asarray([ball]), self.data.intrinsics)[0]
 					color = (0,0,255)
 					cv2.circle(img, (int(cx), int(cy)), 6, color, 2, lineType=cv2.LINE_AA)

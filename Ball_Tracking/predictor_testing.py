@@ -2284,5 +2284,5 @@ def integrate_predictor_test_with_wizard(wizard):
 
 		wizard.scrub.valueChanged.connect(update_on_scrub)
 	
-	print("Predictor test tab integrated")
+	# print("Predictor test tab integrated")
 
