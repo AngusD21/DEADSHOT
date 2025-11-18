@@ -37,6 +37,7 @@ from Communications.gantry_comm import Gantry      # already in your tree
 from Path_Planning_2D.smart_path_planner import plan_smart, Limits
 from Ball_Tracking.graphics_objects import apply_dark_theme, CollapsibleCard, AspectImageView, BackgroundLogo
 
+
 # ===============================
 # Configuration
 # ===============================
@@ -234,11 +235,19 @@ class GantrySim:
 		self.ui_status = UiStatusSubscriber()
 		# self.sim_status_pub = SimStatusPublisher()
 
+		self.out_root = os.path.join("captures", "intercept_feedback")
+		os.makedirs(self.out_root, exist_ok=True)
+		self._session_dir = None
+		self._session_log_path = None
+		self._itc_counter = 0
+
 		# Try initial connect (optional)
 		try:
 			self.connect_hw(self.hw_port, self.hw_baud)
 		except Exception as e:
 			print("[HW] Not connected:", e)
+
+		
 
 
 	# ---------------------------------
@@ -687,6 +696,50 @@ class GantrySim:
 			self.tx_blink_until = time.time() + 0.20  # still blink on attempt
 			print("[HW] send failed:", e)
 
+	def _log_intercept_feedback(self, itc, feedback, impact_time):
+		# Lazily create a session folder once per sim run
+		if self._session_dir is None:
+			timestamp = time.strftime("%Y%m%d_%H%M%S")
+			self._session_dir = os.path.join(self.out_root, f"session_int_{timestamp}")
+			os.makedirs(self._session_dir, exist_ok=True)
+			self._session_log_path = os.path.join(self._session_dir, "intercept_feedback.jsonl")
+
+		self._itc_counter += 1
+
+		record = {
+			"wall_time": time.time(),
+			"impact_time": float(impact_time),
+			"intercept_index": self._itc_counter,
+
+			# from intercept message (if available)
+			"cmd_x_mm": getattr(itc, "x_mm", None),
+			"cmd_y_mm": getattr(itc, "y_mm", None),
+			"t_hit_s": getattr(itc, "t_hit_s", None),
+			"source": getattr(itc, "source", None),
+
+			# from feedback dict
+			"success": bool(feedback.get("success")),
+			"catch_type": feedback.get("catch_type"),
+			"distance_mm": float(feedback.get("distance", float("nan"))),
+			"catch_radius_mm": float(feedback.get("catch_radius", float("nan"))),
+			"overlap_pct": float(feedback.get("overlap_pct", float("nan"))),
+
+			"impact_pos_mm": feedback.get("impact_pos"),    # (x,y)
+			"carriage_pos_mm": feedback.get("carriage_pos"),
+
+			"time_in_zone_s": float(feedback.get("time_in_zone", 0.0)),
+			"response_time_s": float(feedback.get("response_time", 0.0)),
+			"travel_distance_mm": float(feedback.get("travel_distance", 0.0)),
+		}
+
+		try:
+			# NOTE: open the *file*, not the directory
+			with open(self._session_log_path, "a", encoding="utf-8") as f:
+				json.dump(record, f)
+				f.write("\n")
+		except Exception as e:
+			print(f"[SIM] Failed to log intercept feedback: {e}")
+
 	def update(self, dt):
 		with self.lock:
 			rcv_st = self.ui_status.latest()
@@ -898,6 +951,7 @@ class GantrySim:
 					impact_time = getattr(itc, 'impact_timestamp', now)
 					feedback = self.check_interception_success(itc.x_mm, itc.y_mm, impact_time)
 					self.intercept_feedback = feedback
+					self._log_intercept_feedback(itc, feedback, impact_time)
 					self.feedback_display_until = now + 4.0  # Display for 10 seconds
 					
 					# Print detailed feedback

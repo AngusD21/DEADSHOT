@@ -258,6 +258,7 @@ class CameraWorker(QtCore.QThread):
 		self.intercept_detected = False
 		self.last_z_velocity = 0.0  # Track vertical velocity to detect apex
 		self.consecutive_descent_frames = 0  # Count frames to confirm descent
+		self.review_has_intercept = False
 
 		# ----- Drop Test Mode -----
 		self.calibration_mode = False
@@ -274,6 +275,7 @@ class CameraWorker(QtCore.QThread):
 		self._poll_timer.timeout.connect(self._poll_arduino)
 		self._poll_timer.start()
 
+		self.arduino_stats = []
 		self._last_q_ts = 0.0
 		self._io_rate_ts = time.time()
 		self._tx_since = 0
@@ -417,10 +419,12 @@ class CameraWorker(QtCore.QThread):
 						send_ts = getattr(self, "_last_hw_tx", None)
 						if send_ts is not None:
 							lat_ms = (t_arduino_host - send_ts) * 1000.0
-							self.event.emit(
-								f"[LATENCY] ACK_T for ({x_ack:.1f},{y_ack:.1f}) "
-								f"after {lat_ms:.1f} ms (Arduino time-mapped)"
-							)
+							# self.event.emit(
+							# 	f"[LATENCY] ACK_T for ({x_ack:.1f},{y_ack:.1f}) "
+							# 	f"after {lat_ms:.1f} ms (Arduino time-mapped)"
+							# )
+							self.arduino_stats.append([x_ack, y_ack, ack_ms, lat_ms, send_ts, self.arduino_sync_ms, self.arduino_sync_host_ts])
+						
 
 				elif line.startswith("ACK_TS,"):
 					# Here you can compute latency from send -> ACK
@@ -829,17 +833,26 @@ class CameraWorker(QtCore.QThread):
 					"meas_r": None,
 					"meas_xyz": None,
 					"meas_depth": None,
+					"height": None,
+
 					"intercept_t": None,
 					"intercept_xyz": None,
 					"sent_intercept": False,
+
 					"tracker_state": None,
 					"ekf_pred": None,
 					"trajectory_px": None,
+					"ball_out_of_frame": False,
+
 					"state": None,
 					"backfill_added": None,
 					"backfill_reject": None,
+					"phase_start_time": None,
+					"_last_hw_tx": None,
+
 					"debug": {} if self.save_detection_debug else None
 				}
+
 				debug_dict = {} if self.save_detection_debug else None
 
 				if self.calibration_mode:
@@ -863,6 +876,7 @@ class CameraWorker(QtCore.QThread):
 						self.intercept_detected = False
 						self.consecutive_descent_frames = 0
 						self.phase_start_time.clear()
+						self.arduino_stats.clear()
 						
 						# try to seed
 						if self.save_detection_debug:
@@ -1042,6 +1056,7 @@ class CameraWorker(QtCore.QThread):
 								pred_y_ratio = pred_px[1] / base_h
 								if pred_px[0] < 0 or pred_px[0] >= base_w or pred_px[1] < 0 or pred_px[1] >= base_h or pred_y_ratio < 0.01:
 									self.ball_out_of_frame = True
+									meta["ball_out_of_frame"] = True
 									self.out_of_frame_pred_xyz = p_pred.copy()
 									# Don't increment miss streak - ball is expected to be out of frame
 									if self.det_state == "ASCENDING":
@@ -1102,6 +1117,7 @@ class CameraWorker(QtCore.QThread):
 							meta["meas_px"] = (cx, cy)
 							meta["meas_r"] = exp_r
 							meta["meas_xyz"] = xyz_p
+							meta["height"] = float(xyz_p[1])
 							
 							# Draw detection and trajectory
 							if show_bgr is not None and self.view_mode != "Fast":
@@ -1122,6 +1138,7 @@ class CameraWorker(QtCore.QThread):
 								pass
 							p_snapshot = np.array(p_pred, dtype=float, copy=True)
 							self.v_hist.append(p_snapshot)
+							meta["height"] = float(p_snapshot[1])
 							# self.pos_hist.append((pred_px[0], pred_px[1]))
 							
 							if self.miss_streak >= self.LOSE_AFTER_MISSES:
@@ -1174,10 +1191,6 @@ class CameraWorker(QtCore.QThread):
 									
 									meta["intercept_t"] = float(t_hit)
 									meta["intercept_xyz"] = [float(p_hit[0]), float(p_hit[1]), float(p_hit[2])]
-
-									# print(f"[INTERCEPT] t_hit={t_hit:.4f}s, "
-									# 		f"p_hit={p_hit}"
-									# 		f"det_state={self.det_state}, miss_streak={self.miss_streak}")
 									
 									# SPARSE SENDING LOGIC - Only send during descent at controlled rate
 									if authority == "LIVE" and x_mm is not None and y_mm is not None:
@@ -1195,6 +1208,7 @@ class CameraWorker(QtCore.QThread):
 														self._hw_send(cmd)
 
 														meta["sent_intercept"] = True
+														meta["_last_hw_tx"] = self._last_hw_tx
 														det_ts = meta.get("ts", now)   # fall back to now if missing
 														send_ts = time.time()
 														lat_ms = (send_ts - det_ts) * 1000.0
@@ -1266,6 +1280,7 @@ class CameraWorker(QtCore.QThread):
 					# Intercepted, return to "IDLE" after 5 second cool down
 					elif self.det_state == "INTERCEPTED":
 						intercept_time = time.time()
+						self.review_has_intercept = True
 						
 						# Send final interception message with actual impact timestamp
 						if self.itc_pub:
@@ -1311,6 +1326,7 @@ class CameraWorker(QtCore.QThread):
 							self.itc_pub.publish(x_mm=0.0,y_mm=0.0,t_hit_s=0.0,source="IDLE")
 
 					meta["state"] = self.det_state
+					meta["phase_start_time"] = self.phase_start_time.copy()
 					# Continue with prebuffer and review logic...
 					self._prebuf.append((depth_u16.copy(), meta.copy()))
 
@@ -1322,9 +1338,33 @@ class CameraWorker(QtCore.QThread):
 								self.review.tick(depth_u16, meta)
 							else:
 								try:
-									self.review.stop_and_render()
+									# Check that this was a "real" intercept flight
+									# phases = self.phase_start_time.keys()
+									# has_full_pipeline = (
+									# 	self.review_has_intercept and
+									# 	("ASCENDING"  in phases) and
+									# 	("CLIMAX"     in phases) and
+									# 	("DESCENDING" in phases) and
+									# 	("INTERCEPTED" in phases)
+									# )
+
+									if self.review_has_intercept:
+										# Keep this one
+										self.review.stop_and_render(self.arduino_stats, predictor=self.predictor_mode)
+										self.review_has_intercept = False
+									else:
+										# Discard the noisy / partial run
+										if self.review:
+											print("CLEARING THE RUBBISH!")
+											# Hard reset buffers without writing to disk
+											self.review.frames.clear()
+											self.review.meta.clear()
+											self.review.detected_frame_count = 0
+											self.review.active = False
+											self.review._prebuffer_copied = False
 								except Exception:
 									pass
+
 								self._postroll_until = 0.0
 						else:
 							# normal ticking while recording (during pre/detect/track)

@@ -155,7 +155,7 @@ class ReviewCapture:
 		# Set flag so future tick() calls don't add prebuffer frames again
 		self._prebuffer_copied = True
 
-	def stop_and_render(self):
+	def stop_and_render(self, arduino_stats=None, predictor=None):
 		if not (self.enabled and self.active):
 			self.active = False
 			self._prebuffer_copied = False  # Reset for next capture
@@ -191,6 +191,11 @@ class ReviewCapture:
 			m0["detected_frame_count"] = int(self.detected_frame_count)
 			m0["saved_frame_count"] = int(len(self.frames))
 			m0["fps_saved"] = float(self.fps)
+
+			if arduino_stats is not None:
+				m0["arduino_stats"] = arduino_stats
+			if predictor is not None:
+				m0["predictor_mode"] = str(predictor)
 
 		# Depth stack
 		if len(self.frames) > 0:
