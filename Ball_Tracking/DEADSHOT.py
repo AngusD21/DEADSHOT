@@ -39,7 +39,7 @@ PINGPONG_RADIUS_MM = 20.0  # 40mm diameter
 
 # IPC rate limit - OPtimisED FOR SPARSE UPDATES
 IPC_MIN_PERIOD_S = 0.05  # 20Hz max during descent (was 30Hz always)
-DESCENT_SEND_INTERVAL_S = 0.2  # Send every 100ms during descent for smooth tracking
+DESCENT_SEND_INTERVAL_S = 0.1  # Send every 100ms during descent for smooth tracking
 POSTBUFFER_SEC = 0.5
 
 REVIEW_OUT_DIR = "captures"
@@ -1503,14 +1503,23 @@ class CameraWorker(QtCore.QThread):
 			# Reset per-stream flags so the next _open_camera() sets them afresh
 			self.has_rgb = False
 			self.intrinsics = None
+			self.color_intrinsics = None
 			self.pc = None
 			self._last_cloud = None
-			# Let the UI know the camera is now “down”
+			
+			# CRITICAL: Reset filter objects to clear internal state
+			self.depth_to_disparity = None
+			self.disparity_to_depth = None
+			self.spatial = None
+			self.temporal = None
+			self.hole_fill = None
+			
+			# Let the UI know the camera is now "down"
 			try:
 				self.camera_ok.emit(False)
 			except Exception:
 				pass
-	
+
 	def stop(self):
 		self._running = False
 	
